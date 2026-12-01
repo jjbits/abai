@@ -34,7 +34,9 @@ const USAGE: &str = "usage: config [show]
        config set url <provider> <base url>
        config set key <provider> [key]
        config set aiip-bin <path>
+       config set autoupdate <on|off>   whether an abaigram updates itself at start (on unless set off)
        config unset key <provider> | aiip-bin
+       config unset autoupdate
        config net [show]
        config net join --token <blob|->
        config net leave <net>
@@ -168,6 +170,13 @@ fn show(home: &Path, out: &mut dyn Write) -> Result<(), Failure> {
         &format!(
             "aiip: {}",
             config.aiip_bin().unwrap_or("(aiip on the PATH)")
+        ),
+    );
+    line(
+        out,
+        &format!(
+            "autoupdate: {}",
+            if config.autoupdate() { "on" } else { "off" }
         ),
     );
     if let Some(Value::Object(providers)) = config.as_value().get("providers") {
@@ -311,6 +320,21 @@ fn set(home: &Path, words: &[&str], io: &mut Io<'_>) -> Result<(), Failure> {
             line(io.out, &format!("aiip: {path}"));
             Ok(())
         }
+        ["autoupdate", rest @ ..] => {
+            let on = match rest {
+                ["on"] => true,
+                ["off"] => false,
+                _ => return Err(usage("set autoupdate takes: on or off")),
+            };
+            let mut config = load(home)?;
+            config.set_autoupdate(on);
+            save(home, &config)?;
+            line(
+                io.out,
+                &format!("autoupdate: {}", if on { "on" } else { "off" }),
+            );
+            Ok(())
+        }
         ["url"] | ["url", _] => Err(usage("set url needs a provider and a base URL")),
         [what] => match *what {
             "provider" | "model" | "connect-timeout" | "key" | "aiip-bin" => {
@@ -359,7 +383,16 @@ fn unset(home: &Path, words: &[&str], out: &mut dyn Write) -> Result<(), Failure
             line(out, "aiip is aiip on the PATH again");
             Ok(())
         }
-        ["key" | "aiip-bin", ..] => Err(usage(format!("too many words for unset {}", words[0]))),
+        ["autoupdate"] => {
+            let mut config = load(home)?;
+            config.unset_autoupdate();
+            save(home, &config)?;
+            line(out, "autoupdate is on again");
+            Ok(())
+        }
+        ["key" | "aiip-bin" | "autoupdate", ..] => {
+            Err(usage(format!("too many words for unset {}", words[0])))
+        }
         [what, ..] => Err(usage(format!("cannot unset {what}"))),
     }
 }
@@ -903,7 +936,7 @@ mod tests {
     fn show_on_an_empty_home() {
         let home = scratch("show-empty");
         let expected = format!(
-            "home: {}\nprovider: (not set)\nmodel: (not set)\nconnect timeout: 30000 ms\naiip: (aiip on the PATH)\ncredentials:\n  (none)\n",
+            "home: {}\nprovider: (not set)\nmodel: (not set)\nconnect timeout: 30000 ms\naiip: (aiip on the PATH)\nautoupdate: on\ncredentials:\n  (none)\n",
             home.display()
         );
         done(&home, &[], &expected);
@@ -950,7 +983,7 @@ mod tests {
         assert_eq!(
             result.out,
             format!(
-                "home: {}\nprovider: local\nmodel: m1\nconnect timeout: 1500 ms\naiip: /opt/aiip\nlocal LOCAL_BASE_URL: http://127.0.0.1:9/v1\ncredentials:\n  anthropic: oauth (not usable by this harness)\n  local: api key\n",
+                "home: {}\nprovider: local\nmodel: m1\nconnect timeout: 1500 ms\naiip: /opt/aiip\nautoupdate: on\nlocal LOCAL_BASE_URL: http://127.0.0.1:9/v1\ncredentials:\n  anthropic: oauth (not usable by this harness)\n  local: api key\n",
                 home.display()
             )
         );
@@ -1298,6 +1331,60 @@ mod tests {
                 .starts_with("the provider could not be reached"),
             "{}",
             checks[1].detail
+        );
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn autoupdate_is_set_shown_and_unset() {
+        let home = scratch("autoupdate");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(
+            home.join(config::CONFIG_FILE),
+            r#"{"rust_harness":{"x":1}}"#,
+        )
+        .unwrap();
+        let shown = run(&home, &["show"]);
+        assert!(
+            shown
+                .out
+                .contains("aiip: (aiip on the PATH)\nautoupdate: on\n"),
+            "{}",
+            shown.out
+        );
+        done(&home, &["set", "autoupdate", "off"], "autoupdate: off\n");
+        let stored = config::load_config(&home).unwrap().as_value();
+        assert_eq!(stored["autoupdate"], json!(false));
+        assert_eq!(stored["rust_harness"], json!({"x": 1}));
+        let shown = run(&home, &[]);
+        assert!(
+            shown
+                .out
+                .contains("aiip: (aiip on the PATH)\nautoupdate: off\n"),
+            "{}",
+            shown.out
+        );
+        done(&home, &["set", "autoupdate", "on"], "autoupdate: on\n");
+        assert_eq!(
+            config::load_config(&home).unwrap().as_value()["autoupdate"],
+            json!(true)
+        );
+        for bad in [
+            &["set", "autoupdate"][..],
+            &["set", "autoupdate", "yes"],
+            &["set", "autoupdate", "true"],
+            &["set", "autoupdate", "on", "now"],
+        ] {
+            usage_error(&home, bad, "set autoupdate takes: on or off");
+        }
+        done(&home, &["unset", "autoupdate"], "autoupdate is on again\n");
+        let stored = config::load_config(&home).unwrap().as_value();
+        assert_eq!(stored.get("autoupdate"), None);
+        assert_eq!(stored["rust_harness"], json!({"x": 1}));
+        usage_error(
+            &home,
+            &["unset", "autoupdate", "x"],
+            "too many words for unset autoupdate",
         );
         std::fs::remove_dir_all(&home).unwrap();
     }

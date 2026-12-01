@@ -17,6 +17,7 @@ pub mod region;
 #[cfg(unix)]
 pub mod sidecar;
 pub mod time;
+pub mod update_gate;
 
 /// The version of this crate.
 pub const ABAI_STUB_VERSION: &str = env!("CARGO_PKG_VERSION");

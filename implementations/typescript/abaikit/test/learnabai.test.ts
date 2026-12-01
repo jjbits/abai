@@ -50,7 +50,7 @@ describe("the guide", () => {
 		const guide = loadGuide();
 		// every fenced block, whatever its info string, so a ts block's closing fence never opens the next
 		const fenced = [...guide.text.matchAll(/^```[a-z]*\n([\s\S]*?)^```$/gm)].flatMap((m) => m[1].split("\n"));
-		const stubVerbs = ["", "install", "run", "config", "doctor", "manifest", "mcp"];
+		const stubVerbs = ["", "install", "run", "config", "doctor", "manifest", "mcp", "update"];
 		let abaikitLines = 0;
 		let entryLines = 0;
 		for (const raw of fenced) {

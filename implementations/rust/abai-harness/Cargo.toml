@@ -19,6 +19,11 @@ libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 ureq = "3"
+# for updating at start: the hashes and the ed25519 signature of a release,
+# and its package, a gzip of a tar
+base64 = "0.23"
+flate2 = "1"
+ring = "0.17"
 
 [lints]
 workspace = true

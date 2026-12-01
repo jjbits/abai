@@ -328,6 +328,8 @@ export async function connectNetwork(input: ConnectNetworkInput): Promise<Connec
 	let daemon: AiipDaemon | undefined;
 	let reuse: RunNetwork | undefined;
 	const fail = async (reason: string): Promise<ConnectNetworkOutcome> => {
+		// the previous attach's network is not handed back, so nobody else could stop its mail loops
+		if (reuse) await reuse.mail.stop();
 		// what this run started and owns goes with the failure; a shared directory's daemon stays
 		if (owned && daemon?.spawned) await daemon.stop();
 		if (required) throw new Error(`the program requires a network: ${reason}`);
@@ -335,12 +337,17 @@ export async function connectNetwork(input: ConnectNetworkInput): Promise<Connec
 		return { absent: reason, declared: isDeclared };
 	};
 
-	let dir: string;
+	let dir: string | undefined;
+	let unusable: string | undefined;
 	try {
-		dir = networkDirFor(env, program) as string;
+		dir = networkDirFor(env, program);
+		if (dir === undefined) unusable = `the program has no name to keep its network under; set ${ENV_NET_DIR}`;
 	} catch (error) {
+		unusable = errorMessage(error);
+	}
+	if (dir === undefined) {
 		if (current) await current.stop();
-		return fail(errorMessage(error));
+		return fail(unusable as string);
 	}
 	reuse = current !== undefined && current.daemon.dir === dir ? current : undefined;
 	if (current && !reuse) await current.stop();
@@ -359,7 +366,12 @@ export async function connectNetwork(input: ConnectNetworkInput): Promise<Connec
 	}
 
 	if (daemon === undefined) {
-		const bin = aiipBinaryFor(env, readConfig(abaiHome(env)));
+		let bin: string | undefined;
+		try {
+			bin = aiipBinaryFor(env, () => readConfig(abaiHome(env)));
+		} catch (error) {
+			return fail(errorMessage(error));
+		}
 		if (bin === undefined) return fail(NO_BINARY);
 		try {
 			daemon = await ensureAiipDaemon(dir, { bin, spawn: input.spawn, env });
@@ -393,7 +405,11 @@ export async function connectNetwork(input: ConnectNetworkInput): Promise<Connec
 	let network: RunNetwork;
 	if (reuse) {
 		network = reuse;
-		await reuse.retake();
+		try {
+			await reuse.retake();
+		} catch (error) {
+			return fail(`the daemon could not list memberships: ${errorMessage(error)}`);
+		}
 	} else {
 		network = new RunNetwork(daemon, memberships, owned, note);
 	}

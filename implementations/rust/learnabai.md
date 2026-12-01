@@ -107,8 +107,13 @@ fn declarations() -> Declarations {
     Declarations::new("myprog", [Mode::Turns, Mode::Thread, Mode::Sidecar]) // the first is the default
         .entry("./target/release/myprog abai")   // how the entry is reached: a runnable command line
         .check_run("./target/release/myprog --demo") // a short command that exercises the channels
-        .audit_path("abai-audit.jsonl")           // relative to the directory of abaigram.yaml;
-                                                  // the default is ~/.abai/audit/myprog.jsonl
+        .audit_path("~/.myprog/audit.jsonl")      // optional: the default is ~/.abai/audit/myprog.jsonl;
+                                                  // a relative path is under the directory of abaigram.yaml,
+                                                  // which an update leaves behind: not with .update(...)
+        .update(                                  // optional: where releases are published and the key that
+            "https://git.gearedagents.com/abaigrams/myprog", // signs them; the program then updates itself
+            ["ed25519:..."],                      // at start
+        )
         .cell(Cell::int("queue.depth", "Jobs waiting."))
         .cell(
             Cell::int("worker.count", "Active workers. The pool resizes at the next batch.")
@@ -300,6 +305,7 @@ The verbs the entry serves:
 <prog> abai doctor           offline: manifest, entry, content, modes; online: the model
 <prog> abai manifest         print the effective manifest
 <prog> abai mcp              serve the agent's tools to an MCP client over stdio
+<prog> abai update [--check]   look for a newer release now and install it
 ```
 
 The manifest exists twice and must agree: in code (the source of truth at
@@ -561,9 +567,11 @@ Environment variables, all optional: `ABAI_MODE` (`turns`, `thread` or
 stdin is a terminal), and for the network
 below `ABAI_NET_DIR`, `ABAI_NET_TOKEN` and `ABAI_AIIP_BIN`. In sidecar
 mode the program finds the harness binary in this order:
-`ABAI_HARNESS_BIN`, the declarations' `.harness_path(...)`,
-`rust_harness.bin` in `~/.abai/config.json`, then `abai-harness` on the
-PATH. Running Rust programs are listed in `~/.abai/run-rust/`.
+`ABAI_HARNESS_BIN`, then `abai-harness` beside the program, in an
+installed release (a package carries it there; the stub takes it only
+when `abai-release.json` is beside `bin`), then the declarations'
+`.harness_path(...)`, then `rust_harness.bin` in `~/.abai/config.json`,
+then `abai-harness` on the PATH. Running Rust programs are listed in `~/.abai/run-rust/`.
 
 A program that declares `.network(doc, required)` puts its agent on an
 aiip network. The harness talks to aiip's daemon over its socket; the
@@ -598,11 +606,59 @@ The audit log (`.audit_path(...)` in the declarations; default
 `~/.abai/audit/<name>.jsonl`) records every act of control with its
 reason, consent and outcome. Read it when you wonder what the agent did.
 
+Releases and updates. A program that declares `.update(source, keys)`
+checks its source at most once a day at start, installs a newer signed
+release without asking, and runs the same command line again.
+`<entry> config set autoupdate off`, or `ABAI_AUTOUPDATE=off` for one
+run, turns it off. A checkout or a build directory never updates; only
+an installed copy does. An installed copy is a directory of releases
+behind the link `current`:
+
+```
+<dir>/myprog/current -> 1.4.0
+<dir>/myprog/1.4.0/bin/myprog
+<dir>/myprog/1.4.0/abaigram.yaml, abai/..., abai-release.json
+```
+
+The program is run through the link. An update unpacks the next release
+beside the installed one and moves the link in one step. A running
+process keeps the release it started from, and the release an update
+came from is kept until the next update. A process that is still
+running two updates later has lost the files of its release; the
+manifest's deviations say so. So nothing your program must
+keep belongs inside its release directory: leave `.audit_path(...)` out
+(the default is under `~/.abai`), and keep state under the person's
+home. The question to the source has 3 seconds at a start, the
+downloads together 120 seconds; a package is at most 200 MiB, and 1 GiB
+unpacked.
+
+To publish a release:
+
+```
+abaikit-rs keygen                        # once; keep the key, and put the ed25519:... line it prints in .update(...)
+cargo build --release
+abaikit-rs pack . --version 1.4.0        # on each target's machine: writes dist/myprog-1.4.0-<target>.tar.gz
+abaikit-rs sign dist/*.tar.gz            # once, with every target's package in dist
+```
+
+Then upload the packages, `SHA256SUMS` and `SHA256SUMS.sig` as the
+assets of the release tagged `v1.4.0`. A person installs the package for
+their machine with four lines:
+
+```
+mkdir -p ~/.local/share ~/.local/bin
+tar -xzf myprog-1.4.0-<target>.tar.gz -C ~/.local/share
+ln -sfn 1.4.0 ~/.local/share/myprog/current
+ln -sf ~/.local/share/myprog/current/bin/myprog ~/.local/bin/myprog
+```
+
+~/.local/bin must be on the PATH.
+
 ## 7. Where this instantiation departs from the contract (deviations)
 
 The first is in every manifest this stub writes, the second when
-`thread` is declared and the last when `sidecar` is, so an agent reading
-the manifest sees them too:
+`thread` is declared, the third when `sidecar` is and the last when
+`update` is, so an agent reading the manifest sees them too:
 
 {{deviations}}
 
@@ -642,3 +698,10 @@ sidecar mode needs a Unix system.
 - Never make `check.run` depend on the network, credentials, or state it
   does not create itself.
 - Never touch `target/` or files `.gitignore` names.
+- Never publish a release whose packages are not all named in one signed
+  SHA256SUMS: an installed copy refuses it.
+- Never lose the signing key or drop it from the declarations before a
+  release signed by the new key has been out long enough: an installed
+  copy accepts only what its own declared keys signed.
+- Never keep the audit log or any state inside the release directory of
+  a program that declares update: the next update leaves it behind.

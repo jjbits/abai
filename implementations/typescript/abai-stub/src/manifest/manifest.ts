@@ -117,6 +117,24 @@ export interface TurnDecl {
 	timeout: string;
 }
 
+/** The manifest's `update`: the program updates itself from `source` at start (section 4.6). */
+export interface UpdateDecl {
+	/** Where its releases are published: an https address, or http on the loopback interface. */
+	source: string;
+	/** ed25519 public keys, each `ed25519:<base64 of the 32 bytes>`; a release must be signed by one of them. */
+	keys: string[];
+}
+
+/**
+ * An update key: `ed25519:` and the standard base64 of a 32-byte public key,
+ * in its one canonical spelling (the last character carries four bits), so
+ * two entries are the same key only when they are the same text.
+ */
+export const UPDATE_KEY_PATTERN = /^ed25519:[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+/** The path of an update source: `/<owner>/<name>`, after any base path the server sits under. */
+const UPDATE_SOURCE_PATH = /^(?:\/[A-Za-z0-9._~-]+){2,}$/;
+
 export interface Manifest {
 	abaigrammar: string;
 	name: string;
@@ -136,6 +154,8 @@ export interface Manifest {
 	policy?: { confirm_timeout?: string };
 	/** The agent may be a member of an agent network (section 7); `doc` says how its members relate to this program's names. */
 	network?: { required?: boolean; doc: string };
+	/** Where the program's releases are published and whose signature makes one acceptable (section 4.6). */
+	update?: UpdateDecl;
 	/** Where this instantiation departs from the grammar, one sentence each (section 7); a program may add its own. */
 	deviations?: string[];
 	cells: CellDecl[];
@@ -464,6 +484,67 @@ function validateTurn(v: Violations, turn: Record<string, unknown>): void {
 	if (!isDuration(turn.timeout)) v.add(`turns.${turn.name}`, "timeout is required (a duration such as 30s)");
 }
 
+const LOOPBACK_HOSTS: readonly string[] = ["127.0.0.1", "localhost", "[::1]"];
+
+/**
+ * Whether a host may name an update source: exactly `127.0.0.1`, exactly
+ * `[::1]`, or a DNS name: labels joined by `.`, each 1 to 63 of `a-z 0-9 -`,
+ * not starting or ending with `-` and not starting with `xn--`; the last label
+ * has a letter; at most 253 characters in all. The same rule as the Rust
+ * stub's `is_source_host`.
+ */
+export function UPDATE_SOURCE_HOST(host: string): boolean {
+	if (host === "127.0.0.1" || host === "[::1]") return true;
+	if (host === "" || host.length > 253) return false;
+	const labels = host.split(".");
+	return (
+		labels.every((label) => /^[a-z0-9-]{1,63}$/.test(label) && !/^-|-$/.test(label) && !label.startsWith("xn--")) &&
+		/[a-z]/.test(labels[labels.length - 1] as string)
+	);
+}
+
+function validateUpdate(v: Violations, update: unknown): void {
+	if (!isRecord(update)) {
+		v.add("update", "must be an object with source and keys");
+		return;
+	}
+	const source = update.source;
+	let url: URL | undefined;
+	if (typeof source === "string") {
+		try {
+			url = new URL(source);
+		} catch {
+			url = undefined;
+		}
+	}
+	if (typeof source !== "string" || url === undefined) v.add("update.source", "must be an https address");
+	else if (url.protocol === "http:" && !LOOPBACK_HOSTS.includes(url.hostname)) {
+		v.add("update.source", "must be https (http only on the loopback interface)");
+	} else if (url.protocol !== "https:" && url.protocol !== "http:") {
+		v.add("update.source", "must be an https address");
+	} else if (url.username !== "" || url.password !== "" || source.includes("@")) {
+		v.add("update.source", "must not carry credentials");
+	} else if (source.includes("?") || source.includes("#")) {
+		v.add("update.source", "must not carry a query or a fragment");
+	} else if (
+		source !== `${url.origin}${url.pathname}` ||
+		!UPDATE_SOURCE_PATH.test(url.pathname) ||
+		!UPDATE_SOURCE_HOST(url.hostname) ||
+		url.port === "0"
+	) {
+		// as written it must be what a reader of the address reaches: no other spelling of it validates
+		v.add("update.source", "must name a repository as it is written: https://<host>/<owner>/<name>");
+	}
+	const keys = update.keys;
+	if (!Array.isArray(keys) || keys.length === 0) v.add("update.keys", "must list at least one key");
+	else {
+		if (!keys.every((key) => typeof key === "string" && UPDATE_KEY_PATTERN.test(key))) {
+			v.add("update.keys", "each key is ed25519:<base64 of the 32-byte public key>");
+		}
+		if (new Set(keys).size !== keys.length) v.add("update.keys", "lists a key twice");
+	}
+}
+
 /**
  * Validate a manifest in either form. Returns the violations, each
  * `<where>: <what>`; an empty list means the manifest validates.
@@ -515,6 +596,7 @@ export function validateManifest(value: unknown): string[] {
 			v.add("network.required", "must be a boolean");
 		}
 	}
+	if (value.update !== undefined) validateUpdate(v, value.update);
 
 	const cells = validateNamed(v, "cells", value.cells, new Set());
 	for (const cell of cells) validateCell(v, cell);

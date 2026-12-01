@@ -11,6 +11,7 @@
 import { type ChildProcess, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
+import { AuditLog } from "./audit.ts";
 import { fitValue } from "./cells/fit.ts";
 import { type ContentSlots, createContent, findRoot } from "./content.ts";
 import { Endpoint } from "./endpoint.ts";
@@ -19,6 +20,7 @@ import {
 	ENV_HARNESS,
 	ENV_HARNESS_BIN,
 	ENV_LAUNCH_SOCKET,
+	expandHome,
 	type HarnessSelection,
 	runDirFrom,
 	selectHarness,
@@ -684,6 +686,25 @@ export class Abaigram {
 		return this.nullHarness;
 	}
 
+	/**
+	 * @internal One audit line for an update (section 4.6). It is written
+	 * before any harness is attached, so the log is opened for this line
+	 * alone. False when the line could not be written.
+	 */
+	recordUpdate(entry: UpdateAudit): boolean {
+		const path = this.auditPathOverride ?? resolve(this.content.root, expandHome(this.manifest.audit.path));
+		const log = new AuditLog(path);
+		const written = log.append({
+			act: "update",
+			name: entry.version,
+			outcome: entry.outcome,
+			value: { from: entry.from, to: entry.version, source: entry.source },
+			...(entry.error === undefined ? {} : { error: entry.error }),
+		});
+		log.close();
+		return written;
+	}
+
 	private createBinding(connection?: string): DirectBinding {
 		const binding = new DirectBinding(this, {
 			...(this.auditPathOverride === undefined ? {} : { auditPath: this.auditPathOverride }),
@@ -985,6 +1006,57 @@ export interface HarnessModule {
 		manifest: Manifest,
 		env: NodeJS.ProcessEnv,
 	) => Promise<Array<{ name: string; status: "ok" | "fail" | "skip"; detail: string }>>;
+}
+
+/** One audit line of an update, as the harness's updater hands it over. */
+export interface UpdateAudit {
+	/** The release's version. */
+	version: string;
+	/** `ok` installed; `error` refused; `failed` could not be downloaded or installed. */
+	outcome: "ok" | "error" | "failed";
+	/** The installed version. */
+	from: string;
+	source: string;
+	error?: string;
+}
+
+/** How an update ended; the stub reads only the status. */
+export interface UpdateOutcome {
+	status: "skipped" | "offline" | "current" | "available" | "updated" | "refused" | "failed";
+}
+
+/** What the stub uses of the harness package's updater (section 4.6). */
+export interface UpdaterModule {
+	runUpdate?: (request: {
+		manifest: Manifest;
+		/** The script this process was started with. */
+		script: string;
+		env: NodeJS.ProcessEnv;
+		/** `start`: the gate found a check due. `now`: the person asked. `check`: report only. */
+		mode: "start" | "now" | "check";
+		say(line: string): void;
+		audit?(entry: UpdateAudit): void;
+	}) => Promise<UpdateOutcome>;
+	describeUpdate?: (name: string, outcome: UpdateOutcome) => string;
+}
+
+/**
+ * The updater of the harness that came with this program: the package's
+ * `update` export alone, so a plain start that is due a check loads neither
+ * the agent nor a model client. An override of the harness module is asked
+ * for the same two functions.
+ */
+export async function importUpdaterModule(
+	env: NodeJS.ProcessEnv,
+	manifest: Manifest,
+): Promise<UpdaterModule | undefined> {
+	const override = env[ENV_HARNESS_MODULE] || manifest.harness?.path;
+	try {
+		const module = (await import(override || "@abaigram/abai-embedded-harness/update")) as UpdaterModule;
+		return typeof module.runUpdate === "function" ? module : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /** The harness package, found by dynamic import when a program installed it; undefined when it does not resolve. */

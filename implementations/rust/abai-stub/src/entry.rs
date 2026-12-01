@@ -6,8 +6,10 @@ use std::path::PathBuf;
 
 use crate::app::Abaigram;
 use crate::doctor::{DoctorOptions, DoctorReport, run_doctor};
-use crate::env::{self, ENV_MODE, EnvFn};
+use crate::env::{self, ENV_HARNESS, ENV_MODE, EnvFn, HarnessSelection};
+use crate::link::{UpdateMode, UpdateStatus};
 use crate::manifest::{Mode, render_yaml};
+use crate::update_gate;
 
 /// Where the entry writes and what it reads.
 pub struct EntryIo<'a> {
@@ -85,6 +87,7 @@ fn usage_lines(entry: &str) -> Vec<String> {
         format!("{pad}{entry} doctor [--offline] [--json] [--root DIR]"),
         format!("{pad}{entry} manifest [--json] print the effective manifest"),
         format!("{pad}{entry} mcp               serve the agent's tools to an MCP client"),
+        format!("{pad}{entry} update [--check]  look for a newer release now and install it"),
     ]
 }
 
@@ -105,7 +108,13 @@ pub fn run_entry(app: &Abaigram, args: &[String]) -> Option<i32> {
 
 /// [`run_entry`] with the given output, environment and working directory.
 pub fn run_entry_with(app: &Abaigram, args: &[String], io: &mut EntryIo) -> Option<i32> {
-    if args.first().map(String::as_str) != Some("abai") {
+    let plain = args.first().map(String::as_str) != Some("abai");
+    let verb = args.get(1).map(String::as_str);
+    // a plain start checks for a newer release, as the entry's session, install, mcp and run do (section 4.6)
+    if plain || matches!(verb, None | Some("session" | "install" | "mcp" | "run")) {
+        update_at_start(app, io);
+    }
+    if plain {
         return None;
     }
     let code = match run_verb(app, &args[1..], io) {
@@ -118,6 +127,52 @@ pub fn run_entry_with(app: &Abaigram, args: &[String], io: &mut EntryIo) -> Opti
     let _ = io.out.flush();
     let _ = io.err.flush();
     Some(code)
+}
+
+/// The program's own executable, links resolved: an installed program is
+/// run through a link, and the copy is where the real file is.
+fn own_exe() -> Option<PathBuf> {
+    crate::link::own_exe().map(std::path::Path::to_path_buf)
+}
+
+/// The check at a start (section 4.6): the gate, then the updater of the
+/// harness that came with this program. When a newer release was
+/// installed the same command line is run again in this process's place,
+/// and this does not return. A start that cannot check runs as it is.
+fn update_at_start(app: &Abaigram, io: &mut EntryIo) {
+    // a launched program does not check: the `run` that started it did
+    if app.launched()
+        || !update_gate::check_due(
+            app.manifest(),
+            app.harness_selection(),
+            io.env,
+            crate::time::now_ms(),
+        )
+    {
+        return;
+    }
+    // the path is taken before the update: afterwards the old file is the one this process still has open
+    let Some(exe) = own_exe() else {
+        return;
+    };
+    let updated = app
+        .update(UpdateMode::Start, &exe)
+        .is_some_and(|outcome| outcome.status == UpdateStatus::Updated);
+    if !updated {
+        return;
+    }
+    let _ = io.out.flush();
+    let _ = io.err.flush();
+    #[cfg(unix)]
+    {
+        // the release is installed; when this start cannot be replaced it runs on as what it loaded
+        let error = app.run_again(&exe);
+        let _ = writeln!(
+            io.err,
+            "{}: the new release could not be started: {error}",
+            app.manifest().entry
+        );
+    }
 }
 
 fn usage(app: &Abaigram, problem: &str, io: &mut EntryIo) -> std::io::Result<i32> {
@@ -135,6 +190,49 @@ fn run_verb(app: &Abaigram, args: &[String], io: &mut EntryIo) -> std::io::Resul
     let verb = args.first().map(String::as_str);
     let rest = args.get(1..).unwrap_or(&[]);
     match verb {
+        Some("update") => {
+            // look now, whatever the switches and the daily limit say (section 4.6); never under a null harness
+            let mode = match rest {
+                [] => UpdateMode::Now,
+                [flag] if flag == "--check" => UpdateMode::Check,
+                _ => {
+                    return usage(
+                        app,
+                        &format!("update takes --check and nothing else ({})", rest.join(" ")),
+                        io,
+                    );
+                }
+            };
+            if *app.harness_selection() != HarnessSelection::Real {
+                writeln!(
+                    io.err,
+                    "{entry}: update does nothing when {ENV_HARNESS} is set"
+                )?;
+                return Ok(1);
+            }
+            if manifest.update.is_none() {
+                writeln!(
+                    io.err,
+                    "{entry}: {} declares no update source",
+                    manifest.name
+                )?;
+                return Ok(1);
+            }
+            let outcome = own_exe().and_then(|exe| app.update(mode, &exe));
+            let Some(outcome) = outcome else {
+                writeln!(
+                    io.err,
+                    "{entry}: update needs the harness that came with the program, and none was found"
+                )?;
+                return Ok(1);
+            };
+            writeln!(io.out, "{}", outcome.line)?;
+            // --check answers 0 whenever the source answered; update itself, when the program is current or was updated
+            Ok(match outcome.status {
+                UpdateStatus::Current | UpdateStatus::Updated | UpdateStatus::Available => 0,
+                _ => 1,
+            })
+        }
         Some("manifest") => {
             let flags = match parse_flags(rest, &["--json"]) {
                 Ok(flags) => flags,
@@ -433,7 +531,11 @@ mod tests {
             lines[6],
             "       demo abai manifest [--json] print the effective manifest"
         );
-        assert_eq!(lines.len(), 8);
+        assert_eq!(
+            lines[8],
+            "       demo abai update [--check]  look for a newer release now and install it"
+        );
+        assert_eq!(lines.len(), 9);
     }
 
     #[test]

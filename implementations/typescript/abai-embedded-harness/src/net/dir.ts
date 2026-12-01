@@ -50,10 +50,12 @@ export function networkDirFor(env: NodeJS.ProcessEnv, program?: string): string 
 }
 
 /** The aiip binary: `ABAI_AIIP_BIN`, else the configuration's `aiip.bin`, else `aiip` on the PATH; undefined when none is found. */
-export function aiipBinaryFor(env: NodeJS.ProcessEnv, config: AbaiConfig): string | undefined {
+export function aiipBinaryFor(env: NodeJS.ProcessEnv, config: AbaiConfig | (() => AbaiConfig)): string | undefined {
 	const explicit = env[ENV_AIIP_BIN]?.trim();
 	if (explicit) return explicit;
-	const configured = config.aiip?.bin?.trim();
+	// a configuration given as a function is read only now: one that cannot be read does not matter to a run
+	// whose environment names the binary
+	const configured = (typeof config === "function" ? config() : config).aiip?.bin?.trim();
 	if (configured) return configured;
 	return findOnPath(AIIP_BINARY_NAME, env);
 }

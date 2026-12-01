@@ -174,6 +174,155 @@ fn validate_top(out: &mut Vec<String>, m: &Manifest) {
     {
         add(out, "network.doc", "is required when network is declared");
     }
+    if let Some(update) = &m.update {
+        if let Some(problem) = update_source_problem(&update.source) {
+            add(out, "update.source", problem);
+        }
+        if update.keys.is_empty() {
+            add(out, "update.keys", "must list at least one key");
+        } else {
+            if !update.keys.iter().all(|key| is_update_key(key)) {
+                add(
+                    out,
+                    "update.keys",
+                    "each key is ed25519:<base64 of the 32-byte public key>",
+                );
+            }
+            let mut seen = HashSet::new();
+            if !update.keys.iter().all(|key| seen.insert(key)) {
+                add(out, "update.keys", "lists a key twice");
+            }
+        }
+    }
+}
+
+/// What is wrong with an update source, or None when it is an https
+/// address (http on the loopback interface) written as the repository it
+/// names: `https://<host>/<owner>/<name>`, after any base path.
+fn update_source_problem(source: &str) -> Option<&'static str> {
+    let (https, rest) = if let Some(rest) = source.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = source.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return Some("must be an https address");
+    };
+    let (authority, path) = match rest.find(['/', '?', '#']) {
+        Some(at) => rest.split_at(at),
+        None => (rest, ""),
+    };
+    // the loopback test comes first: the host follows any credentials
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    if !https
+        && !matches!(
+            split_authority(host_part),
+            Some(("127.0.0.1" | "localhost" | "[::1]", _))
+        )
+    {
+        return Some("must be https (http only on the loopback interface)");
+    }
+    if source.contains('@') {
+        return Some("must not carry credentials");
+    }
+    if source.contains('?') || source.contains('#') {
+        return Some("must not carry a query or a fragment");
+    }
+    let split = split_authority(authority);
+    let default_port = if https { "443" } else { "80" };
+    let shaped = split.is_some_and(|(host, port)| {
+        is_source_host(host) && port.is_none_or(|p| is_source_port(p, default_port))
+    }) && is_source_path(path);
+    if shaped {
+        None
+    } else {
+        Some("must name a repository as it is written: https://<host>/<owner>/<name>")
+    }
+}
+
+/// An authority as its host and its port, if it has one. None when a
+/// bracketed host is not closed or something other than a port follows it.
+fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.starts_with('[') {
+        let end = authority.find(']')?;
+        let (host, after) = authority.split_at(end + 1);
+        if after.is_empty() {
+            Some((host, None))
+        } else {
+            after.strip_prefix(':').map(|port| (host, Some(port)))
+        }
+    } else {
+        match authority.rfind(':') {
+            Some(at) => Some((&authority[..at], Some(&authority[at + 1..]))),
+            None => Some((authority, None)),
+        }
+    }
+}
+
+/// `127.0.0.1`, `[::1]`, or a DNS name: labels joined by `.`, each 1 to 63
+/// of `a-z 0-9 -`, not starting or ending with `-` and not starting with
+/// `xn--`; the last label has a letter; at most 253 characters in all. The
+/// TypeScript stub's `UPDATE_SOURCE_HOST` is the same rule.
+fn is_source_host(host: &str) -> bool {
+    if host == "127.0.0.1" || host == "[::1]" {
+        return true;
+    }
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    labels.iter().all(|label| {
+        (1..=63).contains(&label.len())
+            && label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && !label.starts_with("xn--")
+    }) && labels
+        .last()
+        .is_some_and(|last| last.chars().any(|c| c.is_ascii_lowercase()))
+}
+
+/// A port as it is written: 1 to 5 digits, no leading zero, at most 65535,
+/// and not the scheme's default.
+fn is_source_port(port: &str, default_port: &str) -> bool {
+    (1..=5).contains(&port.len())
+        && port.chars().all(|c| c.is_ascii_digit())
+        && !port.starts_with('0')
+        && port.parse::<u32>().is_ok_and(|n| n <= 65_535)
+        && port != default_port
+}
+
+/// Two or more segments, each `/` and one or more of `A-Z a-z 0-9 . _ ~ -`,
+/// none `.` or `..`, and nothing after the last.
+fn is_source_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix('/') else {
+        return false;
+    };
+    let segments: Vec<&str> = rest.split('/').collect();
+    segments.len() >= 2
+        && segments.iter().all(|segment| {
+            !segment.is_empty()
+                && *segment != "."
+                && *segment != ".."
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '-'))
+        })
+}
+
+/// Whether a key is `ed25519:` and the canonical base64 of 32 bytes.
+fn is_update_key(key: &str) -> bool {
+    let Some(base64) = key.strip_prefix("ed25519:") else {
+        return false;
+    };
+    let bytes = base64.as_bytes();
+    bytes.len() == 44
+        && bytes[..42]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+        && b"AEIMQUYcgkosw048".contains(&bytes[42])
+        && bytes[43] == b'='
 }
 
 /// The checks every declaration shares. Returns where its own checks report,
@@ -480,8 +629,196 @@ fn validate_turn(out: &mut Vec<String>, at: &str, turn: &TurnDecl, manifest: &Ma
 mod tests {
     use super::*;
     use crate::manifest::testdata::sample;
-    use crate::manifest::{CheckDecl, Mode, NetworkDecl};
+    use crate::manifest::{CheckDecl, Mode, NetworkDecl, UpdateDecl};
     use serde_json::json;
+
+    const KEY: &str = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const SOURCE: &str = "https://git.example.com/abaigrams/demo";
+    const SHAPE: &str =
+        "update.source: must name a repository as it is written: https://<host>/<owner>/<name>";
+    const HTTPS: &str = "update.source: must be an https address";
+    const LOOPBACK: &str = "update.source: must be https (http only on the loopback interface)";
+    const QUERY: &str = "update.source: must not carry a query or a fragment";
+    const CREDENTIALS: &str = "update.source: must not carry credentials";
+    const BAD_KEY: &str = "update.keys: each key is ed25519:<base64 of the 32-byte public key>";
+
+    fn with_update(source: &str, keys: &[&str]) -> Vec<String> {
+        let mut m = sample();
+        m.update = Some(UpdateDecl {
+            source: source.to_string(),
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+        });
+        validate(&m)
+    }
+
+    #[test]
+    fn a_declared_update_validates() {
+        assert_eq!(with_update(SOURCE, &[KEY]), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_update_source_is_https() {
+        assert_eq!(with_update("git.example.com/o/r", &[KEY]), [HTTPS]);
+        assert_eq!(with_update("ftp://x/y", &[KEY]), [HTTPS]);
+        assert_eq!(with_update("http://git.example.com/x", &[KEY]), [LOOPBACK]);
+        for good in [
+            "http://127.0.0.1:8080/abaigrams/demo",
+            "http://localhost:8080/a/b",
+            "http://[::1]:8080/o/r",
+        ] {
+            assert_eq!(with_update(good, &[KEY]), Vec::<String>::new(), "{good}");
+        }
+        for source in [
+            "http://localhost.example.com/o/r",
+            "http://127.0.0.1.example.com/o/r",
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [LOOPBACK], "{source}");
+        }
+    }
+
+    #[test]
+    fn an_update_source_has_no_credentials_query_or_fragment() {
+        assert_eq!(
+            with_update("https://user:pw@git.example.com/x", &[KEY]),
+            [CREDENTIALS]
+        );
+        assert_eq!(
+            with_update("https://@git.example.com/o/r", &[KEY]),
+            [CREDENTIALS]
+        );
+        for source in [
+            "https://git.example.com/x?ref=main",
+            "https://git.example.com/o/r?",
+            "https://git.example.com/o/r#",
+            "https://git.example.com/o/r#top",
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [QUERY], "{source}");
+        }
+    }
+
+    #[test]
+    fn an_update_source_is_written_as_the_address_it_is() {
+        // these do not start with the scheme as written, so the first rule
+        // refuses them; TypeScript, which parses them as URLs, gives the
+        // shape message
+        for source in [
+            "https:/git.example.com/o/r",
+            "https:git.example.com/o/r",
+            " https://git.example.com/o/r",
+            "HTTPS://git.example.com/o/r",
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [HTTPS], "{source}");
+        }
+        for source in [
+            "https://GIT.example.com/o/r",
+            "https://git.example.com/a/../o/r",
+            "https://git.example.com/a/./r",
+            "https://git.example.com/o/r/",
+            "https://git.example.com//o/r",
+            "https://git.example.com",
+            "https://git.example.com/only",
+            "https://git.example.com:443/o/r",
+            "http://127.0.0.1:80/o/r",
+            "https://git.example.com:08443/o/r",
+            "https://git.example.com:65536/o/r",
+            "https://git.example.com:/o/r",
+            "https://-git.example.com/o/r",
+            "https://git.example.com./o/r",
+            "https://[::1/o/r",
+            "https://[]/o/r",
+            "https://git.example.com/o/r%20",
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [SHAPE], "{source}");
+        }
+        for good in [
+            "https://git.example.com:8443/o/r",
+            "https://git.example.com/base/o/r",
+            "https://[::1]:8443/o/r",
+        ] {
+            assert_eq!(with_update(good, &[KEY]), Vec::<String>::new(), "{good}");
+        }
+    }
+
+    #[test]
+    fn an_update_source_host_is_a_dns_name_or_the_loopback() {
+        for good in [
+            "https://git.example.com/o/r",
+            "https://forgejo/o/r",
+            "https://a-b.example/o/r",
+            "https://1a.example/o/r",
+            "https://git.example.com:8443/o/r",
+            "http://127.0.0.1:8080/o/r",
+            "http://localhost/o/r",
+            "http://[::1]:8080/o/r",
+            "https://localhost/o/r",
+            "https://127.0.0.1/o/r",
+            "https://[::1]/o/r",
+        ] {
+            assert_eq!(with_update(good, &[KEY]), Vec::<String>::new(), "{good}");
+        }
+        let long_host = format!("https://{}/o/r", "a".repeat(300));
+        let long_label = format!("https://{}.example/o/r", "a".repeat(64));
+        for source in [
+            "https://1.2.3.4/o/r",
+            "https://127.1/o/r",
+            "https://0x7f.1/o/r",
+            "https://1.2.3/o/r",
+            "https://0127.0.0.1/o/r",
+            "https://123/o/r",
+            "https://a.1/o/r",
+            "https://a..b/o/r",
+            "https://-a/o/r",
+            "https://a-/o/r",
+            "https://a./o/r",
+            "https://a_b/o/r",
+            "https://xn--bcher-kva.example/o/r",
+            "https://[0::1]/o/r",
+            "https://[::01]/o/r",
+            "https://[0:0:0:0:0:0:0:1]/o/r",
+            "https://[:::]/o/r",
+            "https://h.example:0/o/r",
+            "https://h.example:65536/o/r",
+            &long_host,
+            &long_label,
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [SHAPE], "{source}");
+        }
+        for source in [
+            "http://127.1/o/r",
+            "http://[0:0:0:0:0:0:0:1]/o/r",
+            "http://user@example.com/o/r",
+            "http://example.com/o/r?x",
+        ] {
+            assert_eq!(with_update(source, &[KEY]), [LOOPBACK], "{source}");
+        }
+    }
+
+    #[test]
+    fn update_keys() {
+        assert_eq!(
+            with_update(SOURCE, &[]),
+            ["update.keys: must list at least one key"]
+        );
+        let a42 = "A".repeat(42);
+        for bad in [
+            format!("rsa:{}=", "A".repeat(43)),
+            format!("ed25519:{a42}="),
+            format!("ed25519:{a42}B="),
+            format!("ed25519:{}", "A".repeat(44)),
+        ] {
+            assert_eq!(with_update(SOURCE, &[&bad]), [BAD_KEY], "{bad}");
+        }
+        let other = format!("ed25519:{a42}E=");
+        assert_eq!(with_update(SOURCE, &[&other]), Vec::<String>::new());
+        assert_eq!(
+            with_update(SOURCE, &[KEY, &other, KEY]),
+            ["update.keys: lists a key twice"]
+        );
+        assert_eq!(
+            with_update(SOURCE, &["x", "y", "x"]),
+            [BAD_KEY, "update.keys: lists a key twice"]
+        );
+    }
 
     fn has(manifest: &Manifest, violation: &str) {
         let found = validate(manifest);

@@ -639,6 +639,19 @@ pub struct NetworkDecl {
     pub doc: String,
 }
 
+/// The manifest's `update`: the program updates itself from `source` at
+/// start (section 4.6).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateDecl {
+    /// Where its releases are published: an https address, or http on the
+    /// loopback interface.
+    pub source: String,
+    /// ed25519 public keys, each `ed25519:<base64 of the 32 bytes>`; a
+    /// release must be signed by one of them.
+    pub keys: Vec<String>,
+}
+
 /// The manifest: everything the agent may observe and control (section 7).
 ///
 /// Fields serialize in this order, which is the order of `abaigram.yaml`.
@@ -665,6 +678,9 @@ pub struct Manifest {
     pub policy: Option<PolicyDecl>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<NetworkDecl>,
+    /// Where the program's releases are published and whose signature makes one acceptable (section 4.6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update: Option<UpdateDecl>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub deviations: Vec<String>,
     #[serde(default)]
@@ -934,6 +950,33 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(cap.example, Some(Value::Null));
+    }
+
+    #[test]
+    fn an_update_section_deserializes_and_refuses_unknown_fields() {
+        let mut value = serde_json::to_value(testdata::sample()).unwrap();
+        value["update"] = json!({
+            "source": "https://git.example.com/abaigrams/demo",
+            "keys": ["ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="]
+        });
+        let manifest: Manifest = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(
+            manifest.update,
+            Some(UpdateDecl {
+                source: "https://git.example.com/abaigrams/demo".to_string(),
+                keys: vec!["ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()],
+            })
+        );
+        value["update"]["channel"] = json!("beta");
+        assert!(serde_json::from_value::<Manifest>(value).is_err());
+    }
+
+    #[test]
+    fn no_update_serializes_no_update_key() {
+        let manifest = testdata::sample();
+        assert_eq!(manifest.update, None);
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert!(value.get("update").is_none());
     }
 
     #[test]

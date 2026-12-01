@@ -552,7 +552,36 @@ impl Embedded for Linked {
             Some(&stub.manifest.name),
             stub.manifest.network.as_ref(),
         ));
+        // what a program that declares `update` is told of it; none of it is a failed check
+        let exe = abai_stub::link::own_exe();
+        if let Some(detail) = crate::update::status(&stub.manifest, &process_env, exe) {
+            checks.push(abai_stub::doctor::DoctorCheck {
+                name: "update".to_string(),
+                status: abai_stub::doctor::CheckStatus::Ok,
+                detail,
+            });
+        }
         Some(checks)
+    }
+
+    fn update(
+        &self,
+        stub: Arc<StubCore>,
+        mode: abai_stub::link::UpdateMode,
+        exe: &Path,
+    ) -> Option<abai_stub::link::UpdateOutcome> {
+        let env = |name: &str| self.env(name);
+        let mut say = |line: &str| eprintln!("{line}");
+        let outcome = crate::update::run(crate::update::Request {
+            manifest: &stub.manifest,
+            exe,
+            mode,
+            env: &env,
+            now_ms: abai_stub::time::now_ms(),
+            timeouts: crate::update::Timeouts::default(),
+            say: &mut say,
+        });
+        Some(outcome.into_stub(&stub.manifest.name))
     }
 }
 

@@ -386,6 +386,20 @@ turns:
     }
 
     #[test]
+    fn an_update_renders_before_the_deviations() {
+        let mut manifest = sample();
+        manifest.update = Some(crate::manifest::UpdateDecl {
+            source: "https://git.example.com/abaigrams/demo".to_string(),
+            keys: vec!["ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".to_string()],
+        });
+        let text = render_yaml(&manifest);
+        let block = "update:\n  source: \"https://git.example.com/abaigrams/demo\"\n  keys:\n    - \"ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"\n";
+        assert!(text.contains(block), "{text}");
+        assert!(text.find("policy:").unwrap() < text.find("update:").unwrap());
+        assert!(text.find("update:").unwrap() < text.find("deviations:").unwrap());
+    }
+
+    #[test]
     fn one_trailing_newline_and_no_trailing_spaces() {
         let text = render_yaml(&sample());
         assert!(text.ends_with('\n'));

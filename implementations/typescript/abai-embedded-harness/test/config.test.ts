@@ -5,8 +5,10 @@ import { builtinProviders } from "@arx-06/ai/providers/all";
 import { afterEach, describe, expect, test } from "vitest";
 import {
 	abaiHome,
+	autoupdateEnabled,
 	CONFIG_FILE,
 	DEFAULT_CONNECT_TIMEOUT_MS,
+	deviceIdFor,
 	FileCredentialStore,
 	readConfig,
 	writeConfig,
@@ -54,8 +56,80 @@ describe("the configuration directory", () => {
 		expect(readConfig(dir).aiip).toEqual({ bin: "/opt/aiip" });
 		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ connectTimeoutMs: 1, aiip: { bin: 5 } }));
 		expect(readConfig(dir).aiip).toBeUndefined();
+		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ connectTimeoutMs: 1, aiip: ["/opt/aiip"] }));
+		expect(readConfig(dir).aiip).toBeUndefined();
 		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ connectTimeoutMs: 1, aiip: null }));
 		expect(readConfig(dir).aiip).toBeUndefined();
+	});
+
+	test("fields this harness does not know survive a read and a write", () => {
+		const dir = home();
+		writeFileSync(
+			join(dir, CONFIG_FILE),
+			JSON.stringify({ provider: "anthropic", rust_harness: { bin: "/x/abai-harness" }, future: 7 }),
+		);
+		writeConfig(dir, readConfig(dir));
+		const written = JSON.parse(readFileSync(join(dir, CONFIG_FILE), "utf8"));
+		expect(written.rust_harness).toEqual({ bin: "/x/abai-harness" });
+		expect(written.future).toBe(7);
+		expect(written.provider).toBe("anthropic");
+		expect("extra" in written).toBe(false);
+	});
+
+	test("aiip keeps its other fields", () => {
+		const dir = home();
+		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ aiip: { bin: "/a", other: 1 } }));
+		writeConfig(dir, readConfig(dir));
+		expect(JSON.parse(readFileSync(join(dir, CONFIG_FILE), "utf8")).aiip).toEqual({ bin: "/a", other: 1 });
+		expect(readConfig(dir).aiip).toEqual({ bin: "/a", other: 1 });
+	});
+
+	test("autoupdate round-trips when it is a boolean, and any other stored value reads as off", () => {
+		const dir = home();
+		for (const value of [true, false]) {
+			writeConfig(dir, { connectTimeoutMs: 1, autoupdate: value });
+			expect(readConfig(dir).autoupdate).toBe(value);
+			expect(autoupdateEnabled(readConfig(dir))).toBe(value);
+		}
+		// the person's off switch never fails open: "off", "no", 0 and null are all off
+		for (const value of ["off", "no", "on", 0, null]) {
+			writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ autoupdate: value }));
+			expect(autoupdateEnabled(readConfig(dir))).toBe(false);
+		}
+		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ provider: "anthropic" }));
+		expect(readConfig(dir).autoupdate).toBeUndefined();
+		expect(autoupdateEnabled(readConfig(dir))).toBe(true);
+	});
+
+	test("a field named extra, __proto__ or constructor in the file survives a rewrite", () => {
+		const dir = home();
+		const text = '{"extra":{"a":1},"__proto__":{"b":2},"constructor":3,"model":"m"}';
+		writeFileSync(join(dir, CONFIG_FILE), text);
+		writeConfig(dir, { ...readConfig(dir), model: "n" });
+		const written = readFileSync(join(dir, CONFIG_FILE), "utf8");
+		expect(written).toContain('"extra": {\n    "a": 1\n  }');
+		expect(written).toContain('"__proto__": {\n    "b": 2\n  }');
+		expect(written).toContain('"constructor": 3');
+		expect(written).toContain('"model": "n"');
+		expect(({} as Record<string, unknown>).b).toBeUndefined();
+	});
+
+	test("a file that is not an object is refused, as a file that is not JSON is", () => {
+		const dir = home();
+		for (const text of ["[]", '"x"', "7", "null"]) {
+			writeFileSync(join(dir, CONFIG_FILE), text);
+			expect(() => readConfig(dir), text).toThrow(/not a JSON object/);
+			expect(readFileSync(join(dir, CONFIG_FILE), "utf8"), text).toBe(text);
+		}
+	});
+
+	test("making the device id keeps fields this harness does not know", () => {
+		const dir = home();
+		writeFileSync(join(dir, CONFIG_FILE), JSON.stringify({ future: { x: 1 } }));
+		const id = deviceIdFor(dir);
+		const written = JSON.parse(readFileSync(join(dir, CONFIG_FILE), "utf8"));
+		expect(written.deviceId).toBe(id);
+		expect(written.future).toEqual({ x: 1 });
 	});
 
 	test("credentials live in a private file, read fresh, written through modify", async () => {

@@ -14,6 +14,7 @@ import { type AbaikitIo, errorMessage, processIo, UsageError } from "./io.ts";
 import { runLearnabai } from "./learnabai.ts";
 import { runNew } from "./new.ts";
 import { runRun } from "./run.ts";
+import { runKeygen, runPubkey, runSign } from "./sign.ts";
 
 export { type AbaikitIo, processIo, UsageError } from "./io.ts";
 
@@ -34,22 +35,29 @@ export type ParsedArgs =
 	  }
 	| { verb: "new"; name: string; lang: "ts"; level?: number; dir?: string; abaiImport?: string }
 	| { verb: "abaify"; repo: string; level?: number; mode?: Mode; rounds?: number; dryRun: boolean }
-	| { verb: "run"; repo: string; args: string[] };
+	| { verb: "run"; repo: string; args: string[] }
+	| { verb: "keygen"; key?: string }
+	| { verb: "pubkey"; key?: string }
+	| { verb: "sign"; key?: string; out?: string; add: boolean; files: string[] };
 
 export type Verb = ParsedArgs["verb"];
 
 const USAGE = [
-	"usage: abaikit learnabai|check|new|abaify|run ...",
+	"usage: abaikit learnabai|check|new|abaify|run|keygen|pubkey|sign ...",
 	"       abaikit learnabai [--section <name>] [--json] [--skill] [--skill-dir <dir>]",
 	"       abaikit check <repo> [--level <1-4>] [--mode <turns|thread|sidecar>] [--entry <cmd>] [--runs <n>] [--timeout <seconds>] [--json]",
 	"       abaikit new <name> --lang <ts> [--level <1-4>] [--dir <dir>]",
 	"       abaikit abaify <repo> [--level <1-4>] [--mode <turns|thread|sidecar>] [--rounds <n>] [--dry-run]",
 	"       abaikit run <repo> [--] ARGS",
+	"       abaikit keygen [--key <file>]",
+	"       abaikit pubkey [--key <file>]",
+	"       abaikit sign [--key <file>] [--out <dir>] [--add] <package>...",
 	"       abaikit abai ...            the standard agent entry (session, install, manifest, doctor, config, mcp, run)",
 	"",
 	"learnabai prints the guide for an agent; check verifies a repository's conformance and needs no model;",
 	"new creates a fresh abaigram; abaify retrofits an existing repository, adding and never removing;",
 	"run starts the repository's program with everything after -- as its arguments.",
+	"keygen makes the key that signs an abaigram's releases, sign writes SHA256SUMS and SHA256SUMS.sig for them, pubkey prints the key for the manifest's update.",
 ];
 
 type FlagKind = "bool" | "string" | "int" | "level" | "mode";
@@ -209,6 +217,26 @@ export function parseArgs(argv: string[]): ParsedArgs {
 			const after = rest.slice(1);
 			return { verb, repo, args: after[0] === "--" ? after.slice(1) : after };
 		}
+		case "keygen":
+		case "pubkey": {
+			const { positionals, values } = scan(verb, rest, { "--key": "string" });
+			if (positionals.length > 0) throw new UsageError(`unexpected argument ${positionals[0]}`);
+			return { verb, key: values["--key"] as string | undefined };
+		}
+		case "sign": {
+			const { positionals, values } = scan(verb, rest, { "--key": "string", "--out": "string", "--add": "bool" });
+			const add = values["--add"] === true;
+			if (add && positionals.length > 0)
+				throw new UsageError("sign --add takes no file: it signs the SHA256SUMS already there");
+			if (!add && positionals.length === 0) throw new UsageError("sign needs at least one file");
+			return {
+				verb,
+				key: values["--key"] as string | undefined,
+				out: values["--out"] as string | undefined,
+				add,
+				files: positionals,
+			};
+		}
 		default:
 			throw new UsageError(`unknown verb ${verb}`);
 	}
@@ -256,6 +284,12 @@ export async function main(argv: string[], io: AbaikitIo = processIo): Promise<n
 				return await runAbaify(parsed, io, bundle);
 			case "run":
 				return await runRun(parsed, io);
+			case "keygen":
+				return runKeygen(parsed, io);
+			case "pubkey":
+				return runPubkey(parsed, io);
+			case "sign":
+				return await runSign(parsed, io);
 		}
 	} catch (error) {
 		if (error instanceof UsageError) {

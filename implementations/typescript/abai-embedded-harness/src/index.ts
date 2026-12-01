@@ -5,6 +5,7 @@ export { type CliIo, type ConfigContext, doctorOnline, type OnlineCheck, runConf
 export {
 	type AbaiConfig,
 	abaiHome,
+	autoupdateEnabled,
 	CONFIG_FILE,
 	CREDENTIALS_FILE,
 	DEFAULT_CONNECT_TIMEOUT_MS,
@@ -40,6 +41,20 @@ export {
 export * from "./transport.ts";
 export { DirectTransport } from "./transport-direct.ts";
 export { SocketTransport, type SocketTransportOptions } from "./transport-socket.ts";
+export {
+	describeUpdate,
+	type InstalledCopy,
+	type InstallSpawn,
+	installedCopy,
+	readStamp,
+	runUpdate,
+	type UpdateAudit,
+	type UpdateMode,
+	type UpdateRequest,
+	type UpdateResult,
+	type UpdateStamp,
+	updateStatus,
+} from "./update.ts";
 export { type ScriptedChannel, scriptedChannel, type UserChannel } from "./user-channel.ts";
 export { ABAI_HARNESS_VERSION } from "./version.ts";
 export { parseWakeCondition, type WakeCondition, wakesFor } from "./wakes.ts";

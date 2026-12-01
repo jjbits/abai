@@ -18,7 +18,8 @@ use crate::manifest::{
     self, ABAIGRAMMAR_VERSION, Access, AttentionDecl, AuditDecl, BudgetDecl, CapabilityDecl,
     CellDecl, CheckDecl, ContentDecl, DEFAULT_CAPABILITY_TIMEOUT, DEFAULT_KNOB_TIMEOUT,
     DecisionDecl, Dispatch, Effect, EventDecl, Field, HarnessDecl, LifecycleDecl, LifecyclePolicy,
-    Manifest, Mode, NetworkDecl, Pause, Policy, PolicyDecl, Schema, StopDecl, TurnDecl, ValueType,
+    Manifest, Mode, NetworkDecl, Pause, Policy, PolicyDecl, Schema, StopDecl, TurnDecl, UpdateDecl,
+    ValueType,
 };
 
 /// Where this Rust instantiation departs from the contract, in every
@@ -29,6 +30,8 @@ pub const INSTANTIATION_DEVIATIONS: &[&str] = &[
 /// Declared by a manifest that lists `thread`.
 pub const THREAD_DEVIATION: &str = "In thread mode a panic on the harness thread is caught and the program runs on as itself; a program built with panic = \"abort\" has no such isolation and must not declare thread mode (section 6.2).";
 /// Declared by a manifest that lists `sidecar`.
+pub const UPDATE_DEVIATION: &str = "An update keeps the release it came from and removes older ones: a process that is still running two updates later has lost the files of its release (section 4.6).";
+
 pub const SIDECAR_DEVIATION: &str = "Under launch the program is attached when it builds its declarations, the first thing in main(), not before main() (section 6.3).";
 
 use crate::region::calls::{CallHandler, Handlers, KnobHandler, Params, StopHandler};
@@ -448,6 +451,7 @@ pub struct Declarations {
     attention: Option<AttentionDecl>,
     policy: Option<PolicyDecl>,
     network: Option<NetworkDecl>,
+    update: Option<UpdateDecl>,
     deviations: Vec<String>,
     cells: Vec<Cell>,
     events: Vec<Event>,
@@ -480,6 +484,7 @@ impl Declarations {
             attention: None,
             policy: None,
             network: None,
+            update: None,
             deviations: Vec::new(),
             cells: Vec::new(),
             events: Vec::new(),
@@ -706,6 +711,20 @@ impl Declarations {
         self
     }
 
+    /// Where releases are published and the keys that sign them; the program
+    /// then updates itself at start (section 4.6).
+    pub fn update<S: Into<String>>(
+        mut self,
+        source: &str,
+        keys: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.update = Some(UpdateDecl {
+            source: source.to_string(),
+            keys: keys.into_iter().map(Into::into).collect(),
+        });
+        self
+    }
+
     /// One of the program's own deviations from the contract.
     pub fn deviation(mut self, sentence: &str) -> Self {
         self.deviations.push(sentence.to_string());
@@ -772,6 +791,9 @@ impl Declarations {
         if self.modes.contains(&Mode::Sidecar) {
             deviations.push(SIDECAR_DEVIATION.to_string());
         }
+        if self.update.is_some() {
+            deviations.push(UPDATE_DEVIATION.to_string());
+        }
 
         let manifest = Manifest {
             abaigrammar: ABAIGRAMMAR_VERSION.to_string(),
@@ -795,6 +817,7 @@ impl Declarations {
             attention: self.attention.clone(),
             policy: self.policy.clone(),
             network: self.network.clone(),
+            update: self.update.clone(),
             deviations,
             cells,
             events,
@@ -964,6 +987,40 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_updates_declares_how_long_a_running_process_keeps_its_files() {
+        let key = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let source = "https://git.example.com/abaigrams/p";
+        let updates = Declarations::new("p", [Mode::Turns])
+            .update(source, [key.to_string()])
+            .manifest()
+            .unwrap()
+            .deviations;
+        assert_eq!(
+            updates.last().map(String::as_str),
+            Some(UPDATE_DEVIATION),
+            "{updates:?}"
+        );
+
+        let plain = Declarations::new("p", [Mode::Turns])
+            .manifest()
+            .unwrap()
+            .deviations;
+        assert!(!plain.iter().any(|d| d == UPDATE_DEVIATION), "{plain:?}");
+
+        let all = Declarations::new("p", [Mode::Thread, Mode::Sidecar])
+            .update(source, [key.to_string()])
+            .manifest()
+            .unwrap()
+            .deviations;
+        let expected: Vec<&str> = INSTANTIATION_DEVIATIONS
+            .iter()
+            .copied()
+            .chain([THREAD_DEVIATION, SIDECAR_DEVIATION, UPDATE_DEVIATION])
+            .collect();
+        assert_eq!(all, expected);
+    }
+
+    #[test]
     fn an_invalid_declaration_is_an_error() {
         let error = Declarations::new("p", [Mode::Turns])
             .cell(Cell::int("Bad Name", "A cell."))
@@ -1037,6 +1094,28 @@ mod tests {
             error.violations,
             ["check.run: is required when check is declared"]
         );
+    }
+
+    #[test]
+    fn an_update_is_declared_and_validated() {
+        let key = "ed25519:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let manifest = Declarations::new("p", [Mode::Turns])
+            .update("https://git.example.com/abaigrams/p", [key])
+            .manifest()
+            .unwrap();
+        assert_eq!(
+            manifest.update,
+            Some(UpdateDecl {
+                source: "https://git.example.com/abaigrams/p".to_string(),
+                keys: vec![key.to_string()],
+            })
+        );
+
+        let error = Declarations::new("p", [Mode::Turns])
+            .update("ftp://x/y", [key])
+            .manifest()
+            .unwrap_err();
+        assert!(error.to_string().contains("update.source"), "{error}");
     }
 
     #[test]

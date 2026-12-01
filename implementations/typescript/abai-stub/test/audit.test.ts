@@ -67,4 +67,21 @@ describe("audit", () => {
 		log.append({ act: "capability", name: "c4", outcome: "ok" });
 		expect(log.tail(10).records).toHaveLength(3);
 	});
+
+	test("an update act is one line that parses back", () => {
+		const path = join(tempDir("abai-audit-upd-"), "a.jsonl");
+		const log = new AuditLog(path);
+		log.append({ act: "update", name: "0.3.0", outcome: "ok", value: { from: "0.2.0", to: "0.3.0" } });
+		log.close();
+		const lines = readFileSync(path, "utf8")
+			.split("\n")
+			.filter((line) => line !== "");
+		expect(lines).toHaveLength(1);
+		expect(JSON.parse(lines[0])).toMatchObject({
+			act: "update",
+			name: "0.3.0",
+			outcome: "ok",
+			value: { from: "0.2.0", to: "0.3.0" },
+		});
+	});
 });

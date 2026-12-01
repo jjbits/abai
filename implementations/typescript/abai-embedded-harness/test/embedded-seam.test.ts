@@ -91,6 +91,40 @@ test("under sidecar the entry spawns the built binary, which fails at once with 
 	expect(result.stderr).toMatch(/no harness attached \(the harness binary exited with 1 before connecting\)/);
 });
 
+test("the stub reaches the updater through the package's update export alone, and a source checkout is never replaced", () => {
+	const copy = mkdtempSync(join(resolve(import.meta.dirname, ".."), "tmp-seam-"));
+	dirs.push(copy);
+	cpSync(example, copy, { recursive: true });
+	const program = join(copy, "counter.ts");
+	// the counter, declaring a source nothing listens on: a request to it would fail, and none is made
+	writeFileSync(
+		program,
+		readFileSync(program, "utf8")
+			.replaceAll("../../src/", `${resolve(import.meta.dirname, "../../abai-stub/src")}/`)
+			.replace(
+				'audit: { path: "./abai-audit.log" },',
+				`audit: { path: "./abai-audit.log" },\n\t\tupdate: { source: "http://127.0.0.1:9/abaigrams/counter", keys: ["ed25519:${"A".repeat(43)}="] },`,
+			),
+	);
+	const home = join(copy, "home");
+	const env = { ...process.env, ABAI_MODE: "", ABAI_HARNESS: "", ABAI_HARNESS_MODULE: "", ABAI_HOME: home };
+	const run = (args: string[]) =>
+		spawnSync(process.execPath, [program, ...args], { cwd: copy, env, encoding: "utf8", timeout: 20_000 });
+	expect(run(["abai", "manifest"]).stdout).toContain("update:\n  source: http://127.0.0.1:9/abaigrams/counter\n");
+	const asked = run(["abai", "update", "--check"]);
+	expect(asked.stdout).toBe("counter: not checked: this copy is not a global npm install\n");
+	expect(asked.status).toBe(1);
+	// a plain start is due a check, loads the updater, is turned away, and runs as it is
+	const plain = run(["1"]);
+	expect(plain.status).toBe(0);
+	// the gate noted that a check was due; the source was never asked
+	expect(JSON.parse(readFileSync(join(home, "update", "counter.json"), "utf8")).due).toMatch(/^\d{4}-/);
+	const doctor = run(["abai", "doctor"]);
+	expect(doctor.stdout).toMatch(
+		/^ok +update: source http:\/\/127\.0\.0\.1:9\/abaigrams\/counter; autoupdate on; not updated here \(this copy is not a global npm install\); never checked$/m,
+	);
+});
+
 /** Three MCP lines: initialize, list the tools, read the cells. */
 const MCP_LINES = [
 	'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}',

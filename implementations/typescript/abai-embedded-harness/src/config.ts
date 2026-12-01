@@ -35,9 +35,21 @@ export interface AbaiConfig {
 	/** Provider settings that are not secrets. */
 	providers?: Record<string, Record<string, string>>;
 	/** The aiip binary that runs this machine's network identities (abaigrammar section 7, `network`). */
-	aiip?: { bin?: string };
+	aiip?: { bin?: string; [key: string]: unknown };
 	/** A stable id for this installation, made by the first login that asks for one (OpenAI's do). */
 	deviceId?: string;
+	/** Whether an abaigram may update itself at start (abaigrammar section 4.6); on unless false. */
+	autoupdate?: boolean;
+	/** Top-level fields this harness does not know, kept as they are when the file is rewritten. */
+	extra?: Record<string, unknown>;
+}
+
+/** The top-level keys this harness reads itself; every other key is kept in `extra`. */
+const KNOWN_KEYS = new Set(["provider", "model", "connectTimeoutMs", "providers", "aiip", "deviceId", "autoupdate"]);
+
+/** Whether updates at start are on: yes unless the configuration says false. */
+export function autoupdateEnabled(config: AbaiConfig): boolean {
+	return config.autoupdate !== false;
 }
 
 /** The configuration directory: `ABAI_HOME`, else `~/.abai`. */
@@ -104,8 +116,23 @@ async function withFileLock<T>(path: string, task: () => Promise<T>): Promise<T>
 
 export function readConfig(home: string): AbaiConfig {
 	const raw = readJson(join(home, CONFIG_FILE));
-	const record = typeof raw === "object" && raw !== null ? (raw as Record<string, unknown>) : {};
+	// a missing file is an empty configuration; a file that is not an object is refused, as one that is not JSON is
+	if (raw !== undefined && (typeof raw !== "object" || raw === null || Array.isArray(raw))) {
+		throw new Error(`${CONFIG_FILE} is not a JSON object`);
+	}
+	const record = (raw ?? {}) as Record<string, unknown>;
 	const timeout = record.connectTimeoutMs;
+	let aiip: AbaiConfig["aiip"];
+	if (typeof record.aiip === "object" && record.aiip !== null && !Array.isArray(record.aiip)) {
+		const { bin, ...rest } = record.aiip as Record<string, unknown>;
+		aiip = typeof bin === "string" ? { ...rest, bin } : rest;
+		// nothing usable in it: read as absent, so a rewrite does not keep an empty object
+		if (Object.keys(aiip).length === 0) aiip = undefined;
+	}
+	// fromEntries makes each an own field, `__proto__` included, where an assignment would not
+	const extra: Record<string, unknown> = Object.fromEntries(
+		Object.entries(record).filter(([key]) => !KNOWN_KEYS.has(key)),
+	);
 	return {
 		...(typeof record.provider === "string" ? { provider: record.provider } : {}),
 		...(typeof record.model === "string" ? { model: record.model } : {}),
@@ -113,17 +140,22 @@ export function readConfig(home: string): AbaiConfig {
 		...(typeof record.providers === "object" && record.providers !== null
 			? { providers: record.providers as Record<string, Record<string, string>> }
 			: {}),
-		...(typeof record.aiip === "object" &&
-		record.aiip !== null &&
-		typeof (record.aiip as { bin?: unknown }).bin === "string"
-			? { aiip: { bin: (record.aiip as { bin: string }).bin } }
-			: {}),
+		...(aiip !== undefined ? { aiip } : {}),
 		...(typeof record.deviceId === "string" && record.deviceId !== "" ? { deviceId: record.deviceId } : {}),
+		// the person's off switch: a value that is not true reads as off, never as the default
+		...(record.autoupdate === undefined ? {} : { autoupdate: record.autoupdate === true }),
+		...(Object.keys(extra).length > 0 ? { extra } : {}),
 	};
 }
 
+/** One flat object: the unknown fields first, then the known ones, which win over a same-named unknown field. */
 export function writeConfig(home: string, config: AbaiConfig): void {
-	writePrivate(join(home, CONFIG_FILE), `${JSON.stringify(config, null, 2)}\n`);
+	const { extra, ...known } = config;
+	const flat: Record<string, unknown> = Object.fromEntries([
+		...Object.entries(extra ?? {}).filter(([key]) => !Object.hasOwn(known, key)),
+		...Object.entries(known),
+	]);
+	writePrivate(join(home, CONFIG_FILE), `${JSON.stringify(flat, null, 2)}\n`);
 }
 
 /** This installation's device id: read from the configuration, else made once and kept there. */

@@ -5,6 +5,7 @@
 		"paths": {
 			"@abaigram/abai-stub": ["./abai-stub/src/index.ts"],
 			"@abaigram/abai-embedded-harness": ["./abai-embedded-harness/src/index.ts"],
+			"@abaigram/abai-embedded-harness/update": ["./abai-embedded-harness/src/update.ts"],
 			"@abaigram/abaikit": ["./abaikit/src/index.ts"]
 		}
 	},

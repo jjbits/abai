@@ -1,6 +1,6 @@
 {
 	"name": "@abaigram/abai-embedded-harness",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"license": "MIT",
 	"repository": {
 		"type": "git",
@@ -20,6 +20,11 @@
 			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
+		"./update": {
+			"types": "./dist/update.d.ts",
+			"import": "./dist/update.js",
+			"default": "./dist/update.js"
+		},
 		"./package.json": "./package.json"
 	},
 	"publishConfig": {
@@ -32,9 +37,9 @@
 		"test": "vitest --run"
 	},
 	"dependencies": {
-		"@abaigram/abai-stub": "0.2.0",
-		"@arx-06/agent": "1.5.2",
-		"@arx-06/ai": "1.5.2",
+		"@abaigram/abai-stub": "0.3.0",
+		"@arx-06/agent": "1.6.1",
+		"@arx-06/ai": "1.6.1",
 		"typebox": "1.3.27"
 	},
 	"engines": {

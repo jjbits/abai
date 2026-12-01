@@ -11,7 +11,7 @@ import { closeSync, fstatSync, mkdirSync, openSync, readSync, writeSync } from "
 import { dirname } from "node:path";
 import { cutUtf8, type DecisionDecl } from "./manifest/manifest.ts";
 
-export type AuditAct = "capability" | "knob" | "decision" | "turn" | "lifecycle" | "counters" | "message";
+export type AuditAct = "capability" | "knob" | "decision" | "turn" | "lifecycle" | "counters" | "message" | "update";
 export type AuditOutcome = "ok" | "error" | "forbidden" | "agent" | "default" | "stub" | "failed";
 
 export interface AuditRecord {
@@ -20,7 +20,7 @@ export interface AuditRecord {
 	/** The connection that acted (`k1`, `k2`, ...); absent for counters. */
 	conn?: string;
 	act: AuditAct;
-	/** The capability, cell, decision or counter name. */
+	/** The capability, cell, decision or counter name; for `update`, the version of the release. */
 	name: string;
 	/** The request id or hook id. */
 	id?: string;

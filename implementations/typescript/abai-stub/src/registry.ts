@@ -14,6 +14,7 @@ import {
 	type Mode,
 	type Policy,
 	type TurnDecl,
+	type UpdateDecl,
 	validateManifest,
 } from "./manifest/manifest.ts";
 
@@ -54,6 +55,8 @@ export interface AbaigramOptions {
 	policy?: Manifest["policy"];
 	/** The agent may be a member of an agent network; `doc` says how its members relate to this program's names. */
 	network?: Manifest["network"];
+	/** Where releases are published and the keys that sign them; the program then updates itself at start (section 4.6). */
+	update?: UpdateDecl;
 	/** The program's own deviations; the instantiation's are appended. */
 	deviations?: string[];
 	cells?: Record<string, CellOptions>;
@@ -70,6 +73,8 @@ export const INSTANTIATION_DEVIATIONS: readonly string[] = [
 	"A cooperative pause holds the program at its next touchpoint, not inside safepoint(): a safepoint cannot block, since the resume arrives on the same event loop that would be blocked. The flag is still one load at a safepoint, and os pause (the launcher's signal) holds the program anywhere (section 5.5).",
 	"Under launch the child is attached as soon as its endpoint is accepted, a moment after its first statement rather than before it: Node cannot listen in a constructor. A program that wants the agent present from its first line awaits attach() (section 6.3).",
 ];
+export const UPDATE_DEVIATION =
+	"An update installs the signed package through npm, offline, from the dependencies the package carries: the package's files are replaced in place, so a process of the same program that is already running may load a file of the new release at a later import, and an install that is interrupted can leave the package unusable until it is installed again (section 4.6).";
 export const THREAD_DEVIATION =
 	"In thread mode the harness has no thread of its own: Node runs one event loop, so the harness runs on the program's loop between the program's callbacks, live, and a long synchronous step on either side delays the other. Isolation is what one loop allows: a harness listener that throws while the program emits, decides or gives a turn is caught at the binding, a failed agent run ends that run alone, and a model unreachable at first contact detaches the harness, so the program goes on as itself; an exception or rejection the harness lets escape to the process is a process fault, as for any library on the same loop (section 6.2).";
 export const SIDECAR_DEVIATION =
@@ -125,6 +130,7 @@ export function buildManifest(options: AbaigramOptions): Manifest {
 	const deviations = [...(options.deviations ?? []), ...INSTANTIATION_DEVIATIONS];
 	if (options.modes.includes("thread")) deviations.push(THREAD_DEVIATION);
 	if (options.modes.includes("sidecar")) deviations.push(SIDECAR_DEVIATION);
+	if (options.update !== undefined) deviations.push(UPDATE_DEVIATION);
 
 	const manifest: Manifest = {
 		abaigrammar: ABAIGRAMMAR_VERSION,
@@ -150,6 +156,7 @@ export function buildManifest(options: AbaigramOptions): Manifest {
 		...(options.attention === undefined ? {} : { attention: options.attention }),
 		...(options.policy === undefined ? {} : { policy: options.policy }),
 		...(options.network === undefined ? {} : { network: options.network }),
+		...(options.update === undefined ? {} : { update: options.update }),
 		deviations,
 		cells,
 		events,

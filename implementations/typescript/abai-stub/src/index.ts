@@ -1,5 +1,5 @@
 /** The abai stub: the library a TypeScript program includes to become an abaigram. See spec/abaigrammar.md. */
-export const ABAI_STUB_VERSION = "0.2.0";
+export const ABAI_STUB_VERSION = "0.3.0";
 
 export {
 	type AuditAct,
@@ -66,7 +66,11 @@ export {
 	ENV_HARNESS_MODULE,
 	type EventHandle,
 	type HarnessFactory,
+	importUpdaterModule,
 	type KnobHandle,
+	type UpdateAudit,
+	type UpdateOutcome,
+	type UpdaterModule,
 } from "./program.ts";
 export {
 	type EventSlot,
@@ -91,6 +95,15 @@ export {
 	type StopHandler,
 	THREAD_DEVIATION,
 	type TurnOptions,
+	UPDATE_DEVIATION,
 } from "./registry.ts";
+export {
+	ENV_AUTOUPDATE,
+	ENV_UPDATED,
+	UPDATE_DIR,
+	UPDATE_INTERVAL_MS,
+	updateCheckDue,
+	updatedMark,
+} from "./update-gate.ts";
 export { MAX_SOCKET_PATH_BYTES } from "./wire/descriptor.ts";
 export * from "./wire/index.ts";

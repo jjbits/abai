@@ -1,8 +1,9 @@
 // The standard agent entry (abaigrammar section 4.4), the part the stub
 // provides itself: `<prog> abai manifest` prints the effective manifest and
 // `<prog> abai doctor` runs the offline conformance checks. The verbs that
-// need a harness (session, install, config, mcp, run) are delegated once a
-// harness binding exists; until then the usage says so. Never throws;
+// need a harness (session, install, config, mcp, run, update) are delegated
+// once a harness binding exists; until then the usage says so. The entry is
+// also where a start checks for a newer release (section 4.6). Never throws;
 // resolves to the exit code.
 import { spawn } from "node:child_process";
 import { accessSync, constants, existsSync, readFileSync, statSync } from "node:fs";
@@ -11,9 +12,10 @@ import { findRoot, MANIFEST_FILE } from "./content.ts";
 import { ENV_HARNESS, ENV_MODE, expandHome } from "./env.ts";
 import { validateManifest } from "./manifest/manifest.ts";
 import { parseManifestYaml, renderManifestYaml } from "./manifest/render.ts";
-import { type Abaigram, harnessBinary, importHarnessModule } from "./program.ts";
+import { type Abaigram, harnessBinary, importHarnessModule, importUpdaterModule } from "./program.ts";
+import { ENV_UPDATED, updateCheckDue, updatedMark } from "./update-gate.ts";
 
-export const STUB_VERSION = "0.2.0";
+export const STUB_VERSION = "0.3.0";
 
 export type CheckStatus = "ok" | "fail" | "skip";
 
@@ -63,6 +65,7 @@ function usageLines(entry: string): string[] {
 		`       ${entry} config [set ...]       the machine-level model configuration`,
 		`       ${entry} mcp                  serve the agent's tools to an MCP client over stdio`,
 		`       ${entry} run [--auto] -- ARGS  the harness starts this program as its supervised child`,
+		`       ${entry} update [--check]     look for a newer release now and install it; --check only reports`,
 		"",
 		"doctor  offline conformance checks: the effective manifest, the checked-in",
 		`        ${MANIFEST_FILE}, the identity content, the modes, the audit directory`,
@@ -285,6 +288,88 @@ function printReport(report: DoctorReport, io: EntryIo): void {
 	io.out(report.ok ? "doctor: ok\n" : "doctor: failed\n");
 }
 
+/** The verbs whose start checks for a newer release, as a plain start does (section 4.6). */
+const CHECKING_VERBS: ReadonlySet<string | undefined> = new Set([undefined, "session", "install", "mcp", "run"]);
+
+/**
+ * The check at a start (section 4.6): the gate, then the updater of the
+ * harness that came with this program. True when a newer release was
+ * installed, so the caller runs the command line again. Never throws: a
+ * start that cannot check runs as it is.
+ */
+async function updatedAtStart(app: Abaigram, io: EntryIo): Promise<boolean> {
+	try {
+		// a launched program does not check: the `run` that started it did
+		if (app.launched || !updateCheckDue(app.manifest, app.harnessSelection, io.env)) return false;
+		const script = process.argv[1];
+		if (script === undefined) return false;
+		const updater = await importUpdaterModule(io.env, app.manifest);
+		if (updater?.runUpdate === undefined) return false;
+		const outcome = await updater.runUpdate({
+			manifest: app.manifest,
+			script,
+			env: io.env,
+			mode: "start",
+			say: (line) => io.err(line),
+			audit: (entry) => {
+				if (!app.recordUpdate(entry))
+					io.err(`${app.manifest.name}: the update could not be written to the audit log`);
+			},
+		});
+		return outcome.status === "updated";
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Run the same command line again, now on the release just installed. The
+ * process is replaced, so what this one opened (a port, its endpoint) is
+ * free for the new one and the pid, the terminal and the signals stay as
+ * they were. Where the process cannot be replaced, the new release runs as
+ * a child and this process ends with its exit code.
+ */
+async function runAgain(app: Abaigram, io: EntryIo): Promise<number> {
+	const script = process.argv[1];
+	if (script === undefined) return -1;
+	const command = [process.execPath, ...process.execArgv, script, ...process.argv.slice(2)];
+	const env: Record<string, string> = {};
+	for (const [key, value] of Object.entries({ ...process.env, ...io.env })) {
+		if (value !== undefined) env[key] = value;
+	}
+	env[ENV_UPDATED] = updatedMark(app.manifest.name);
+	// the endpoint's socket and descriptor carry this pid, which the new release keeps
+	app.endpoint?.close("the program is replaced by its update");
+	// what this image wrote is out before it goes: a pipe's writes are not always synchronous
+	for (const stream of [process.stdout, process.stderr]) {
+		await new Promise<void>((resolve) => stream.write("", () => resolve()));
+	}
+	if (typeof process.execve === "function") {
+		try {
+			process.execve(process.execPath, command, env);
+		} catch {
+			// the child below
+		}
+	}
+	const child = spawn(process.execPath, command.slice(1), { stdio: "inherit", env });
+	const forward = (signal: NodeJS.Signals): void => {
+		if (child.exitCode === null && child.signalCode === null) child.kill(signal);
+	};
+	const forwarded: NodeJS.Signals[] = ["SIGTERM", "SIGINT", "SIGHUP"];
+	for (const signal of forwarded) process.on(signal, forward);
+	try {
+		return await new Promise<number>((resolve) => {
+			child.once("error", (error) => {
+				io.err(`${app.manifest.entry}: the new release could not be started: ${errorMessage(error)}`);
+				resolve(1);
+			});
+			child.once("exit", (code) => resolve(code ?? 1));
+		});
+	} finally {
+		for (const signal of forwarded) process.off(signal, forward);
+	}
+}
+
 /**
  * `<prog> abai <verb> ...`. `args` are the arguments after the program's
  * own name; the first must be `abai`. Resolves to the exit code; -1 means
@@ -295,6 +380,14 @@ export async function runEntry(app: Abaigram, args: string[], io: EntryIo = proc
 		// the entry is one of the five attach places (4.3): a launched program takes up its connection here,
 		// before its own work, so its first touchpoint finds the agent present
 		if (app.launched) await app.attach();
+		else if (await updatedAtStart(app, io)) {
+			try {
+				return await runAgain(app, io);
+			} catch (error) {
+				// the release is installed; this start runs on as what it loaded, and the next one is the new release
+				io.err(`${app.manifest.entry}: the new release could not be started: ${errorMessage(error)}`);
+			}
+		}
 		return -1;
 	}
 	const { manifest } = app;
@@ -305,7 +398,45 @@ export async function runEntry(app: Abaigram, args: string[], io: EntryIo = proc
 	};
 	try {
 		const verb = args[1];
+		if (CHECKING_VERBS.has(verb) && (await updatedAtStart(app, io))) return await runAgain(app, io);
 		switch (verb) {
+			case "update": {
+				// look now, whatever the switches and the daily limit say (section 4.6); never under a null harness
+				const rest = args.slice(2);
+				if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--check")) {
+					return usage(`update takes --check and nothing else (${rest.join(" ")})`);
+				}
+				if (app.harnessSelection !== "real") {
+					io.err(`${manifest.entry}: update does nothing under ${ENV_HARNESS}=${app.harnessSelection}`);
+					return 1;
+				}
+				if (manifest.update === undefined) {
+					io.err(`${manifest.entry}: ${manifest.name} declares no update source`);
+					return 1;
+				}
+				const script = process.argv[1];
+				if (script === undefined) return usage("update cannot tell how this program was started");
+				const updater = await importUpdaterModule(io.env, manifest);
+				if (updater?.runUpdate === undefined) {
+					return usage("update needs the harness package, which is not installed");
+				}
+				const outcome = await updater.runUpdate({
+					manifest,
+					script,
+					env: io.env,
+					mode: rest[0] === "--check" ? "check" : "now",
+					say: (line) => io.err(line),
+					audit: (entry) => {
+						if (!app.recordUpdate(entry))
+							io.err(`${manifest.name}: the update could not be written to the audit log`);
+					},
+				});
+				io.out(`${updater.describeUpdate?.(manifest.name, outcome) ?? `${manifest.name}: ${outcome.status}`}\n`);
+				// --check answers 0 whenever the source answered; update itself, when the program is current or was updated
+				return outcome.status === "current" || outcome.status === "updated" || outcome.status === "available"
+					? 0
+					: 1;
+			}
 			case "manifest": {
 				const flags = parseFlags(args.slice(2), ["--json"]);
 				if (typeof flags === "string") return usage(flags);

@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -95,6 +95,59 @@ describe("abai config", () => {
 		expect(await runConfig(["set", "bogus", "1"], cli)).toBe(2);
 		expect(await runConfig(["set", "connect-timeout", "-1"], cli)).toBe(2);
 		expect(err.join("\n")).toMatch(/usage: abai config/);
+	});
+
+	test("a set keeps the fields other tools wrote", async () => {
+		const dir = home();
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ rust_harness: { bin: "/x/abai-harness" } }));
+		const { cli } = capture(dir);
+		expect(await runConfig(["set", "model", "x"], cli)).toBe(0);
+		const written = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
+		expect(written.rust_harness).toEqual({ bin: "/x/abai-harness" });
+		expect(written.model).toBe("x");
+	});
+
+	test("autoupdate is set off, shown, and unset to on again", async () => {
+		const dir = home();
+		const { cli, out } = capture(dir);
+		expect(await runConfig(["show"], cli)).toBe(0);
+		expect(out.join("")).toContain("autoupdate: on\n");
+		expect(await runConfig(["set", "autoupdate", "off"], cli)).toBe(0);
+		expect(readConfig(dir).autoupdate).toBe(false);
+		out.length = 0;
+		expect(await runConfig(["show"], cli)).toBe(0);
+		expect(out.join("")).toContain("aiip: (aiip on the PATH)\nautoupdate: off\n");
+		expect(await runConfig(["set", "autoupdate", "on"], cli)).toBe(0);
+		expect(readConfig(dir).autoupdate).toBe(true);
+		out.length = 0;
+		expect(await runConfig(["unset", "autoupdate"], cli)).toBe(0);
+		expect(out.join("")).toBe("autoupdate is on again\n");
+		expect("autoupdate" in JSON.parse(readFileSync(join(dir, "config.json"), "utf8"))).toBe(false);
+		out.length = 0;
+		expect(await runConfig(["show"], cli)).toBe(0);
+		expect(out.join("")).toContain("autoupdate: on\n");
+	});
+
+	test("set autoupdate takes only on or off and leaves the file alone otherwise", async () => {
+		const dir = home();
+		const text = JSON.stringify({ autoupdate: false, future: 1 });
+		writeFileSync(join(dir, "config.json"), text);
+		const { cli, err } = capture(dir);
+		expect(await runConfig(["set", "autoupdate", "maybe"], cli)).toBe(2);
+		expect(await runConfig(["set", "autoupdate"], cli)).toBe(2);
+		expect(err.join("\n")).toContain("set autoupdate takes: on or off");
+		expect(readFileSync(join(dir, "config.json"), "utf8")).toBe(text);
+	});
+
+	test("unset aiip-bin keeps aiip's other fields and drops an aiip left empty", async () => {
+		const dir = home();
+		const { cli } = capture(dir);
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ aiip: { bin: "/a", other: 1 } }));
+		expect(await runConfig(["unset", "aiip-bin"], cli)).toBe(0);
+		expect(JSON.parse(readFileSync(join(dir, "config.json"), "utf8")).aiip).toEqual({ other: 1 });
+		writeFileSync(join(dir, "config.json"), JSON.stringify({ aiip: { bin: "/a" } }));
+		expect(await runConfig(["unset", "aiip-bin"], cli)).toBe(0);
+		expect("aiip" in JSON.parse(readFileSync(join(dir, "config.json"), "utf8"))).toBe(false);
 	});
 
 	test("providers lists every provider the harness knows, sorted, with the login each offers", async () => {
@@ -259,6 +312,27 @@ describe("abai config net", () => {
 			"aiip.daemon": ["ok", `aiip-m8 at ${join(net, "aiipd.sock")}`],
 			"aiip.network": ["ok", "beta on fake"],
 		});
+	});
+});
+
+describe("a configuration that cannot be read", () => {
+	test("doctor reports it as failed checks, and every config net verb fails the same way", async () => {
+		const dir = home();
+		writeFileSync(join(dir, "config.json"), "{ not json");
+		const required = { name: "netty", model: {}, network: { required: true, doc: "x" } } as never;
+		const checks = await doctorOnline(required, { ABAI_HOME: dir, PATH: "" });
+		const byName = Object.fromEntries(checks.map((c) => [c.name, [c.status, c.detail]]));
+		expect(byName.online).toEqual(["fail", "config.json is not valid JSON"]);
+		expect(byName["aiip.binary"]).toEqual(["fail", "config.json is not valid JSON"]);
+		expect(byName["aiip.daemon"]?.[0]).toBe("skip");
+		const named = await doctorOnline(required, { ABAI_HOME: dir, PATH: "", ABAI_AIIP_BIN: "/opt/aiip" });
+		expect(named.find((c) => c.name === "aiip.binary")).toMatchObject({ status: "ok", detail: "/opt/aiip" });
+
+		for (const verb of [["net"], ["net", "create", "world", "--as", "alpha"], ["net", "leave", "world"]]) {
+			const { cli, err } = capture(dir);
+			expect(await runConfig(verb, cli, { program: "netty" })).toBe(1);
+			expect(err).toEqual(["abai config net: config.json is not valid JSON"]);
+		}
 	});
 });
 

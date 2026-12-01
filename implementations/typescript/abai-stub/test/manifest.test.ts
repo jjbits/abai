@@ -12,6 +12,7 @@ import {
 	validateManifest,
 } from "../src/manifest/manifest.ts";
 import { parseManifestYaml, renderManifestYaml } from "../src/manifest/render.ts";
+import { buildManifest } from "../src/registry.ts";
 import { FIXTURE_MANIFEST, MINIMAL_MANIFEST } from "./fixtures/manifest.ts";
 
 type Loose = Record<string, any>;
@@ -291,5 +292,211 @@ describe("rendering", () => {
 		const quoted = renderManifestYaml(withOff);
 		expect(quoted).toContain('- "off"');
 		expect(quoted).not.toMatch(/^\s+- off$/m);
+	});
+});
+
+describe("update", () => {
+	const KEY = `ed25519:${"A".repeat(43)}=`;
+	const SOURCE = "https://git.example.com/abaigrams/demo";
+	const update = (value: unknown) => violations(set("update", value));
+
+	test("a declared update validates and renders after network, before deviations", () => {
+		const manifest = buildManifest({
+			name: "demo",
+			modes: ["turns"],
+			network: { doc: "Peers are demos." },
+			update: { source: SOURCE, keys: [KEY] },
+		});
+		expect(validateManifest(manifest)).toEqual([]);
+		expect(manifest.update).toEqual({ source: SOURCE, keys: [KEY] });
+		const text = renderManifestYaml(manifest);
+		expect(text).toContain(`update:\n  source: ${SOURCE}\n  keys:\n    - ${KEY}\n`);
+		expect(text.indexOf("network:")).toBeLessThan(text.indexOf("update:"));
+		expect(text.indexOf("update:")).toBeLessThan(text.indexOf("deviations:"));
+	});
+
+	test("a manifest without update renders no update section", () => {
+		const manifest = buildManifest({ name: "demo", modes: ["turns"] });
+		expect(manifest.update).toBeUndefined();
+		expect(renderManifestYaml(manifest)).not.toContain("update:");
+	});
+
+	test("update must be an object", () => {
+		expect(update("x")).toEqual(["update: must be an object with source and keys"]);
+	});
+
+	test("source is required", () => {
+		expect(update({ keys: [KEY] })).toEqual(["update.source: must be an https address"]);
+	});
+
+	test("source must be https", () => {
+		expect(update({ source: "ftp://x/y", keys: [KEY] })).toEqual(["update.source: must be an https address"]);
+	});
+
+	test("http only on the loopback interface", () => {
+		expect(update({ source: "http://git.example.com/x", keys: [KEY] })).toEqual([
+			"update.source: must be https (http only on the loopback interface)",
+		]);
+	});
+
+	test("http on 127.0.0.1 is accepted", () => {
+		expect(update({ source: "http://127.0.0.1:8080/abaigrams/demo", keys: [KEY] })).toEqual([]);
+	});
+
+	test("http on localhost is accepted", () => {
+		expect(update({ source: "http://localhost:8080/a/b", keys: [KEY] })).toEqual([]);
+	});
+
+	test("source must not carry credentials", () => {
+		expect(update({ source: "https://user:pw@git.example.com/x", keys: [KEY] })).toEqual([
+			"update.source: must not carry credentials",
+		]);
+	});
+
+	test("source must not carry a query", () => {
+		expect(update({ source: "https://git.example.com/x?ref=main", keys: [KEY] })).toEqual([
+			"update.source: must not carry a query or a fragment",
+		]);
+	});
+
+	test("keys must not be empty", () => {
+		expect(update({ source: SOURCE, keys: [] })).toEqual(["update.keys: must list at least one key"]);
+	});
+
+	test("keys are required", () => {
+		expect(update({ source: SOURCE })).toEqual(["update.keys: must list at least one key"]);
+	});
+
+	test("a key needs the ed25519 prefix", () => {
+		expect(update({ source: SOURCE, keys: [`rsa:${"A".repeat(43)}=`] })).toEqual([
+			"update.keys: each key is ed25519:<base64 of the 32-byte public key>",
+		]);
+	});
+
+	test("a key is the base64 of exactly 32 bytes", () => {
+		expect(update({ source: SOURCE, keys: [`ed25519:${"A".repeat(42)}=`] })).toEqual([
+			"update.keys: each key is ed25519:<base64 of the 32-byte public key>",
+		]);
+	});
+
+	test("a key listed twice", () => {
+		expect(update({ source: SOURCE, keys: [KEY, KEY] })).toEqual(["update.keys: lists a key twice"]);
+	});
+
+	test("a source must be written as the address it is: no other spelling of it validates", () => {
+		const shape = ["update.source: must name a repository as it is written: https://<host>/<owner>/<name>"];
+		for (const source of [
+			"https:/git.example.com/o/r",
+			"https:git.example.com/o/r",
+			" https://git.example.com/o/r",
+			"HTTPS://git.example.com/o/r",
+			"https://GIT.example.com/o/r",
+			"https://git.example.com/a/../o/r",
+			"https://git.example.com/o/r/",
+			"https://git.example.com//o/r",
+			"https://git.example.com",
+			"https://git.example.com/only",
+		]) {
+			expect(update({ source, keys: [KEY] }), source).toEqual(shape);
+		}
+		expect(update({ source: "https://git.example.com/base/o/r", keys: [KEY] })).toEqual([]);
+		expect(update({ source: "http://[::1]:8080/o/r", keys: [KEY] })).toEqual([]);
+	});
+
+	test("an empty query, an empty fragment and an empty userinfo are refused too", () => {
+		const query = ["update.source: must not carry a query or a fragment"];
+		expect(update({ source: "https://git.example.com/o/r?", keys: [KEY] })).toEqual(query);
+		expect(update({ source: "https://git.example.com/o/r#", keys: [KEY] })).toEqual(query);
+		expect(update({ source: "https://git.example.com/o/r#top", keys: [KEY] })).toEqual(query);
+		expect(update({ source: "https://@git.example.com/o/r", keys: [KEY] })).toEqual([
+			"update.source: must not carry credentials",
+		]);
+	});
+
+	test("a host that only starts with a loopback name is not loopback", () => {
+		for (const source of ["http://localhost.example.com/o/r", "http://127.0.0.1.example.com/o/r"]) {
+			expect(update({ source, keys: [KEY] })).toEqual([
+				"update.source: must be https (http only on the loopback interface)",
+			]);
+		}
+	});
+
+	test("an update source host is a DNS name or the loopback: the same table as the Rust stub", () => {
+		const shape = ["update.source: must name a repository as it is written: https://<host>/<owner>/<name>"];
+		const loopback = ["update.source: must be https (http only on the loopback interface)"];
+		for (const source of [
+			"https://git.example.com/o/r",
+			"https://forgejo/o/r",
+			"https://a-b.example/o/r",
+			"https://1a.example/o/r",
+			"https://git.example.com:8443/o/r",
+			"http://127.0.0.1:8080/o/r",
+			"http://localhost/o/r",
+			"http://[::1]:8080/o/r",
+			"https://localhost/o/r",
+			"https://127.0.0.1/o/r",
+			"https://[::1]/o/r",
+		]) {
+			expect(update({ source, keys: [KEY] }), source).toEqual([]);
+		}
+		for (const source of [
+			"https://1.2.3.4/o/r",
+			"https://127.1/o/r",
+			"https://0x7f.1/o/r",
+			"https://1.2.3/o/r",
+			"https://0127.0.0.1/o/r",
+			"https://123/o/r",
+			"https://a..b/o/r",
+			"https://-a/o/r",
+			"https://a-/o/r",
+			"https://a./o/r",
+			"https://a_b/o/r",
+			"https://xn--bcher-kva.example/o/r",
+			"https://[0::1]/o/r",
+			"https://[::01]/o/r",
+			"https://[0:0:0:0:0:0:0:1]/o/r",
+			"https://h.example:0/o/r",
+			`https://${"a".repeat(300)}/o/r`,
+			`https://${"a".repeat(64)}.example/o/r`,
+		]) {
+			expect(update({ source, keys: [KEY] }), source).toEqual(shape);
+		}
+		for (const source of ["http://user@example.com/o/r", "http://example.com/o/r?x"]) {
+			expect(update({ source, keys: [KEY] }), source).toEqual(loopback);
+		}
+		// new URL throws on these or rewrites the host before the loopback test,
+		// so the message differs from Rust's; each is still refused
+		for (const source of [
+			"https://a.1/o/r",
+			"https://[:::]/o/r",
+			"https://h.example:65536/o/r",
+			"http://127.1/o/r",
+			"http://[0:0:0:0:0:0:0:1]/o/r",
+		]) {
+			const found = update({ source, keys: [KEY] });
+			expect(found.length, source).toBeGreaterThan(0);
+			for (const violation of found) expect(violation, source).toMatch(/^update\.source: /);
+		}
+	});
+
+	test("a key has one spelling: the canonical base64 of 32 bytes", () => {
+		const bad = ["update.keys: each key is ed25519:<base64 of the 32-byte public key>"];
+		// the same 32 bytes as KEY, with spare bits set in the last character
+		expect(update({ source: SOURCE, keys: [`ed25519:${"A".repeat(42)}B=`] })).toEqual(bad);
+		expect(update({ source: SOURCE, keys: [`ed25519:${"A".repeat(44)}`] })).toEqual(bad);
+		expect(update({ source: SOURCE, keys: [7] })).toEqual(bad);
+		expect(update({ source: SOURCE, keys: [`ed25519:${"A".repeat(42)}E=`] })).toEqual([]);
+	});
+
+	test("a missing keys list is a violation, not a crash", () => {
+		expect(() => buildManifest({ name: "demo", modes: ["turns"], update: { source: SOURCE } as never })).toThrow(
+			/update\.keys: must list at least one key/,
+		);
+	});
+
+	test("buildManifest throws on a bad update", () => {
+		expect(() =>
+			buildManifest({ name: "demo", modes: ["turns"], update: { source: "ftp://x/y", keys: [KEY] } }),
+		).toThrow(/do not validate/);
 	});
 });

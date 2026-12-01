@@ -11,7 +11,9 @@ use serde_json::Value;
 
 use crate::declare::{Declarations, DeclareError};
 use crate::env::{self, EnvFn, HarnessSelection, ModeSelection};
-use crate::link::{Embedded, Harness, InTouchpoint, Outcome, StubCore, Touch};
+use crate::link::{
+    Embedded, Harness, InTouchpoint, Outcome, StubCore, Touch, UpdateMode, UpdateOutcome,
+};
 use crate::manifest::{Manifest, Mode, duration_ms};
 use crate::null::{self, Form, NullHarness};
 use crate::region::calls::{self, Which};
@@ -38,6 +40,8 @@ struct Inner {
     sidecar_error: Option<String>,
     /// The environment variables an attach reads, as they were at startup.
     kept_env: Vec<(&'static str, Option<String>)>,
+    /// A harness launched this process and handed it a connection.
+    launched: bool,
 }
 
 /// The variables that say where the harness binary is.
@@ -339,6 +343,11 @@ impl Abaigram {
                 violations: missing,
             });
         }
+        // the program's own file is found now, when it updates itself: an update may move the
+        // link it was run through. A program that declares no update finds it when it is first asked.
+        if manifest.update.is_some() {
+            let _ = crate::link::own_exe();
+        }
         let mut mode = env::select_mode(&manifest.modes, env);
         let harness = env::select_harness(env);
         // a harness that launched this process handed it a connection:
@@ -358,6 +367,10 @@ impl Abaigram {
         }
         #[cfg(not(unix))]
         let _ = &mut mode;
+        #[cfg(unix)]
+        let was_launched = launched.is_some();
+        #[cfg(not(unix))]
+        let was_launched = false;
         // sidecar mode: the region is a segment a harness process maps
         // too, and the stub listens for one from now on
         let mut sidecar_error = None;
@@ -423,6 +436,7 @@ impl Abaigram {
                 sidecar,
                 sidecar_error,
                 kept_env: KEPT_ENV.map(|name| (name, env(name))).to_vec(),
+                launched: was_launched,
             }),
         })
     }
@@ -542,8 +556,10 @@ impl Abaigram {
         }
         #[cfg(unix)]
         {
-            let program = std::env::current_exe()
-                .map_err(|error| format!("this program's own path is not known: {error}"))?;
+            // the release this process started from, not what the link points at now
+            let program = crate::link::own_exe()
+                .map(Path::to_path_buf)
+                .ok_or("this program's own path is not known")?;
             let mut all = vec![
                 "run".to_string(),
                 "--".to_string(),
@@ -563,6 +579,61 @@ impl Abaigram {
             let _ = args;
             Err("sidecar mode needs a Unix system in this build".to_string())
         }
+    }
+
+    /// Whether a harness launched this process and handed it a connection.
+    pub(crate) fn launched(&self) -> bool {
+        self.inner.launched
+    }
+
+    /// Look for a newer release of the program and, unless the mode is
+    /// `Check`, install it (section 4.6). `exe` is the program's own
+    /// executable, links resolved. The update is done by the harness that
+    /// came with the program: the one linked into it, else the
+    /// `abai-harness` beside it. None when there is neither.
+    pub(crate) fn update(&self, mode: UpdateMode, exe: &Path) -> Option<UpdateOutcome> {
+        let core = &self.inner.core;
+        if let Some(embedded) = self.inner.embedded.get() {
+            return embedded.update(core.clone(), mode, exe);
+        }
+        #[cfg(unix)]
+        {
+            crate::sidecar::update_by_binary(&core.manifest, mode, exe)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
+
+    /// Run the same command line again, now on the release just installed
+    /// at `exe`. The process is replaced, so what this one opened is free
+    /// for the new one, and the pid, the terminal and the signals stay as
+    /// they were. Returns only when the process could not be replaced.
+    #[cfg(unix)]
+    pub(crate) fn run_again(&self, exe: &Path) -> std::io::Error {
+        use std::os::unix::process::CommandExt;
+        // the endpoint's files carry this pid, which the new release keeps
+        if let Some(endpoint) = &self.inner.sidecar {
+            endpoint.close();
+        }
+        let mut args = std::env::args_os();
+        // an installed program is run through the link an update just moved: `exe` is the
+        // release this process started from, and the link beside it is the new one
+        let through_link = (|| {
+            let base = exe.parent()?.parent()?.parent()?;
+            let linked = base.join("current").join("bin").join(exe.file_name()?);
+            linked.is_file().then_some(linked)
+        })();
+        let mut command = std::process::Command::new(through_link.as_deref().unwrap_or(exe));
+        if let Some(arg0) = args.next() {
+            command.arg0(arg0);
+        }
+        command.args(args).env(
+            crate::update_gate::ENV_UPDATED,
+            crate::update_gate::updated_mark(&self.inner.core.manifest.name),
+        );
+        command.exec()
     }
 
     /// The handle of a declared decision.

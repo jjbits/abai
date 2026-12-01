@@ -11,6 +11,7 @@ import type { AuthType, Credential, ModelAuth, Provider } from "@arx-06/ai";
 import {
 	type AbaiConfig,
 	abaiHome,
+	autoupdateEnabled,
 	CREDENTIALS_FILE,
 	deviceIdFor,
 	FileCredentialStore,
@@ -29,6 +30,7 @@ import { AiipClient, type AiipStatus, KNOWN_AIIP_API } from "./net/client.ts";
 import { ensureAiipDaemon, type SpawnFn, socketPathFor } from "./net/daemon.ts";
 import { aiipBinaryFor, ENV_NET_DIR, ENV_NET_TOKEN, networkDirFor } from "./net/dir.ts";
 import { membershipsOnDisk, type NetworkMembership, NO_BINARY, noMembership } from "./net/membership.ts";
+import { updateStatus } from "./update.ts";
 
 /** What the entry tells `config`: the program it runs for, so `config net` finds its network directory; tests inject the rest. */
 export interface ConfigContext {
@@ -75,8 +77,10 @@ const CONFIG_USAGE = [
 	"       abai config login <provider>              sign in with the provider's own flow; --api-key for a key, --browser opens the URL",
 	"       abai config set connect-timeout <ms>",
 	"       abai config set aiip-bin <path>            the aiip binary that runs this machine's network identities",
+	"       abai config set autoupdate <on|off>        whether an abaigram updates itself at start (on unless set off)",
 	"       abai config unset key <provider>",
 	"       abai config unset aiip-bin",
+	"       abai config unset autoupdate",
 	"       abai config net                           this program's network: the state dir, the daemon, the memberships",
 	"       abai config net join --token <blob|->      join a network with an invite (- reads it from stdin, keeping it out of argv)",
 	"       abai config net leave <net>               leave a network, by name or id (local; the authority is not told)",
@@ -97,6 +101,7 @@ async function showConfig(io: CliIo): Promise<number> {
 	io.out(`model: ${config.model ?? "(none)"}\n`);
 	io.out(`connect timeout: ${config.connectTimeoutMs} ms\n`);
 	io.out(`aiip: ${config.aiip?.bin ?? "(aiip on the PATH)"}\n`);
+	io.out(`autoupdate: ${autoupdateEnabled(config) ? "on" : "off"}\n`);
 	for (const [provider, settings] of Object.entries(config.providers ?? {})) {
 		for (const [key, value] of Object.entries(settings)) io.out(`${provider}.${key}: ${value}\n`);
 	}
@@ -161,7 +166,10 @@ async function setConfig(args: string[], io: CliIo): Promise<number> {
 		}
 		case "aiip-bin":
 			if (!a) return usage(io, "set aiip-bin needs a path");
-			return update({ aiip: { bin: a } });
+			return update({ aiip: { ...(config.aiip ?? {}), bin: a } });
+		case "autoupdate":
+			if (a !== "on" && a !== "off") return usage(io, "set autoupdate takes: on or off");
+			return update({ autoupdate: a === "on" });
 		case "key": {
 			if (!a) return usage(io, "set key takes: <provider> [<api key>]");
 			const key = b ?? (await readSecret(`API key for ${a}: `));
@@ -180,12 +188,21 @@ async function unsetConfig(args: string[], io: CliIo): Promise<number> {
 	const [what, a] = args;
 	if (what === "aiip-bin") {
 		const home = abaiHome(io.env);
-		const { aiip: _aiip, ...rest } = readConfig(home);
-		writeConfig(home, rest);
+		const { aiip, ...rest } = readConfig(home);
+		// only the binary goes; the other aiip fields stay, and an aiip left empty goes too
+		const { bin: _bin, ...others } = aiip ?? {};
+		writeConfig(home, Object.keys(others).length > 0 ? { ...rest, aiip: others } : rest);
 		io.out("aiip is aiip on the PATH again\n");
 		return 0;
 	}
-	if (what !== "key" || !a) return usage(io, "unset takes: key <provider>, or aiip-bin");
+	if (what === "autoupdate") {
+		const home = abaiHome(io.env);
+		const { autoupdate: _autoupdate, ...rest } = readConfig(home);
+		writeConfig(home, rest);
+		io.out("autoupdate is on again\n");
+		return 0;
+	}
+	if (what !== "key" || !a) return usage(io, "unset takes: key <provider>, aiip-bin, or autoupdate");
 	await new FileCredentialStore(abaiHome(io.env)).delete(a);
 	io.out(`removed the credential for ${a}\n`);
 	return 0;
@@ -335,13 +352,14 @@ async function withDaemon(
 	context: ConfigContext,
 	operation: (client: AiipClient) => Promise<void>,
 ): Promise<number> {
-	const bin = aiipBinaryFor(io.env, readConfig(abaiHome(io.env)));
-	if (bin === undefined) {
-		io.err(`abai config net: ${NO_BINARY}`);
-		return 1;
-	}
 	let daemon: Awaited<ReturnType<typeof ensureAiipDaemon>>;
 	try {
+		// a configuration that cannot be read fails like any other step of the operation
+		const bin = aiipBinaryFor(io.env, () => readConfig(abaiHome(io.env)));
+		if (bin === undefined) {
+			io.err(`abai config net: ${NO_BINARY}`);
+			return 1;
+		}
 		daemon = await ensureAiipDaemon(dir, { bin, spawn: context.spawn, env: io.env });
 	} catch (error) {
 		io.err(`abai config net: ${errorMessage(error)}`);
@@ -485,12 +503,17 @@ async function networkChecks(manifest: Manifest, env: NodeJS.ProcessEnv): Promis
 	if (declared === undefined && !configured) return checks;
 	// a problem with a network the program does not require is a skip, never a fail
 	const problem = required ? "fail" : "skip";
-	const bin = aiipBinaryFor(env, readConfig(abaiHome(env)));
-	checks.push(
-		bin === undefined
-			? { name: "aiip.binary", status: problem, detail: NO_BINARY }
-			: { name: "aiip.binary", status: "ok", detail: bin },
-	);
+	try {
+		const bin = aiipBinaryFor(env, () => readConfig(abaiHome(env)));
+		checks.push(
+			bin === undefined
+				? { name: "aiip.binary", status: problem, detail: NO_BINARY }
+				: { name: "aiip.binary", status: "ok", detail: bin },
+		);
+	} catch (error) {
+		// the configuration cannot be read, so the binary it may name is not known
+		checks.push({ name: "aiip.binary", status: problem, detail: errorMessage(error) });
+	}
 	let dir: string | undefined;
 	try {
 		dir = networkDirFor(env, manifest.name);
@@ -611,13 +634,35 @@ async function probe(
  * static provider; no model call is made.
  */
 export async function doctorOnline(manifest: Manifest, env: NodeJS.ProcessEnv = process.env): Promise<OnlineCheck[]> {
-	return [...(await modelChecks(manifest, env)), ...(await networkChecks(manifest, env))];
+	return [
+		...(await modelChecks(manifest, env)),
+		...(await networkChecks(manifest, env)),
+		...updateChecks(manifest, env),
+	];
+}
+
+/**
+ * What a program that declares `update` is told about it (section 9): the
+ * source, the switch, the installed version and the last check. No request
+ * is made, and none of it is a failed check. A program that declares none
+ * gets no line.
+ */
+function updateChecks(manifest: Manifest, env: NodeJS.ProcessEnv): OnlineCheck[] {
+	const detail = updateStatus(manifest, env, process.argv[1]);
+	return detail === undefined ? [] : [{ name: "update", status: "ok", detail }];
 }
 
 /** The model's checks: configured, resolves, its endpoint answers, the manifest's constraints. */
 async function modelChecks(manifest: Manifest, env: NodeJS.ProcessEnv): Promise<OnlineCheck[]> {
 	const checks: OnlineCheck[] = [];
-	const setup = createModelSetup(env);
+	let setup: ReturnType<typeof createModelSetup>;
+	try {
+		setup = createModelSetup(env);
+	} catch (error) {
+		// a configuration that cannot be read is a failed check, not a doctor that stops
+		checks.push({ name: "online", status: "fail", detail: errorMessage(error) });
+		return checks;
+	}
 	const { config } = setup;
 	if (!config.provider || !config.model) {
 		checks.push({

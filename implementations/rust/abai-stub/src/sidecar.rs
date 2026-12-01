@@ -263,9 +263,10 @@ fn greeting(stream: &mut UnixStream, deadline: Instant) -> Option<Value> {
     }
 }
 
-/// Where the harness binary is: `ABAI_HARNESS_BIN`, the manifest's
-/// `harness.path`, the machine configuration's `rust_harness.bin`, then
-/// `abai-harness` on the PATH.
+/// Where the harness binary is: `ABAI_HARNESS_BIN`, `abai-harness` beside
+/// the program in an installed release, the manifest's `harness.path`, the
+/// machine configuration's `rust_harness.bin`, then `abai-harness` on the
+/// PATH.
 pub fn find_harness(
     manifest: &Manifest,
     root: Option<&Path>,
@@ -283,6 +284,19 @@ pub fn find_harness(
     };
     if let Some(path) = env(ENV_HARNESS_BIN).filter(|path| !path.trim().is_empty()) {
         return named(ENV_HARNESS_BIN, PathBuf::from(path.trim()));
+    }
+    // the harness that came with the program: a release carries it beside the program.
+    // Only in a release: a build directory or ~/.cargo/bin may hold a harness that is not this program's
+    let beside = crate::link::own_exe()
+        .and_then(Path::parent)
+        .filter(|bin| {
+            bin.parent()
+                .is_some_and(|release| release.join("abai-release.json").is_file())
+        })
+        .map(|dir| dir.join(HARNESS_BIN))
+        .filter(|path| path.is_file());
+    if let Some(path) = beside {
+        return Ok(path);
     }
     if let Some(path) = manifest.harness.as_ref().and_then(|h| h.path.as_deref()) {
         let path = Path::new(path);
@@ -308,6 +322,53 @@ pub fn find_harness(
         format!(
             "the harness binary was not found: set {ENV_HARNESS_BIN}, or put {HARNESS_BIN} on the PATH"
         )
+    })
+}
+
+/// A program that links the stub alone has its update done by the
+/// `abai-harness` beside it, the one its package brought: never by one
+/// found elsewhere on the machine. The manifest goes to it on standard
+/// input and its answer comes back as one JSON line; what it says to the
+/// person goes to this process's standard error. None when there is no
+/// such binary or it gave no answer.
+pub(crate) fn update_by_binary(
+    manifest: &Manifest,
+    mode: crate::link::UpdateMode,
+    exe: &Path,
+) -> Option<crate::link::UpdateOutcome> {
+    use crate::link::{UpdateMode, UpdateOutcome, UpdateStatus};
+    use std::io::Write;
+    let binary = exe.parent()?.join(HARNESS_BIN);
+    if !binary.is_file() {
+        return None;
+    }
+    let mode = match mode {
+        UpdateMode::Start => "start",
+        UpdateMode::Now => "now",
+        UpdateMode::Check => "check",
+    };
+    let mut child = std::process::Command::new(&binary)
+        .arg("update")
+        .arg("--mode")
+        .arg(mode)
+        .arg("--exe")
+        .arg(exe)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .ok()?;
+    let sent = child
+        .stdin
+        .take()
+        .map(|mut stdin| stdin.write_all(manifest.to_json().as_bytes()));
+    let output = child.wait_with_output().ok()?;
+    sent?.ok()?;
+    let line = String::from_utf8_lossy(&output.stdout);
+    let answer: serde_json::Value = serde_json::from_str(line.lines().last()?).ok()?;
+    Some(UpdateOutcome {
+        status: UpdateStatus::parse(answer.get("status")?.as_str()?)?,
+        line: answer.get("line")?.as_str()?.to_string(),
     })
 }
 
@@ -1276,5 +1337,28 @@ mod tests {
                 .contains("was not found")
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_harness_beside_an_executable_outside_a_release_is_not_taken() {
+        // The test executable is in target/debug/deps, and target/debug has no
+        // abai-release.json: it is not in a release layout. The file beside it
+        // is never taken then, because a build directory or ~/.cargo/bin may
+        // hold an abai-harness that is not this program's.
+        let exe = crate::link::own_exe().expect("the test executable");
+        let release = exe.parent().and_then(Path::parent).unwrap();
+        assert!(!release.join("abai-release.json").exists(), "{release:?}");
+        let manifest = crate::declare::Declarations::new("p", [crate::manifest::Mode::Sidecar])
+            .manifest()
+            .unwrap();
+        assert!(manifest.harness.is_none());
+        // no ABAI_HARNESS_BIN, no ABAI_HOME (so no configuration), an empty PATH
+        let nothing = |name: &str| (name == "PATH").then(String::new);
+        assert_eq!(
+            find_harness(&manifest, None, &nothing),
+            Err(format!(
+                "the harness binary was not found: set {ENV_HARNESS_BIN}, or put {HARNESS_BIN} on the PATH"
+            ))
+        );
     }
 }

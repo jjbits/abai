@@ -10,7 +10,7 @@ pair: a Rust program takes the Rust harness, and nothing else.
 |---|---|
 | `abai-stub` | The library a program includes to become an abaigram. No HTTP, no model code. |
 | `abai-harness` | The agent's half: a library a program can link, and the binary `abai-harness`. |
-| `abaikit` | The authoring tool, the binary `abaikit-rs`: `check` and `learnabai`. |
+| `abaikit` | The authoring tool, the binary `abaikit-rs`: `check`, `learnabai`, and the release verbs `pack`, `keygen`, `pubkey`, `sign`. |
 | `example-counter` | A small abaigram that declares one of everything. |
 
 `learnabai.md` is the guide a coding agent follows to make a Rust
@@ -64,8 +64,10 @@ another one the program declares.
 | `sidecar` | in the `abai-harness` process | live; the two share the region as a mapped file |
 
 In sidecar mode the program finds the binary in this order:
-`ABAI_HARNESS_BIN`, the manifest's `harness.path`, `rust_harness.bin` in
-`~/.abai/config.json`, then `abai-harness` on the PATH.
+`ABAI_HARNESS_BIN`, `abai-harness` beside the program, in an installed
+release (only when `abai-release.json` is beside `bin`), the manifest's
+`harness.path`, `rust_harness.bin` in `~/.abai/config.json`, then
+`abai-harness` on the PATH.
 
 ## The entry
 
@@ -77,6 +79,7 @@ In sidecar mode the program finds the binary in this order:
 <prog> abai doctor [--offline] [--json] [--root DIR]
 <prog> abai manifest [--json]
 <prog> abai mcp              serve the agent's tools to an MCP client on stdio
+<prog> abai update [--check]  look for a newer release now and install it
 ```
 
 The harness binary has verbs of its own for programs that are already
@@ -88,6 +91,7 @@ abai-harness attach  (PID | NAME)     serve the program until it ends
 abai-harness session (PID | NAME)     talk to its agent; leave with /quit
 abai-harness mcp     (PID | NAME)     serve its agent's tools to an MCP client
 abai-harness run [--auto] -- PROGRAM ARGS
+abai-harness update --mode M --exe PATH   a stub-only program's update, asked by its entry
 ```
 
 ## The model
@@ -141,6 +145,36 @@ in `ABAI_NET_DIR`.
 A member's message wakes the agent as `abai.net.message`. Messages
 travel in the aiap v1 envelope, and each one is an audit line.
 
+## Updating
+
+A program that declares `.update(source, keys)` updates itself at a
+start. The gate is in the stub and reads one file; the check runs at most
+once a day, by the linked harness, or by the `abai-harness` beside a
+stub-only program. A newer release signed by a declared key is unpacked
+beside the installed one, the link `current` is moved to it, and the same
+command line runs again in the same process. The release an update came
+from is kept; older ones are removed. A process that is still running two
+updates later has lost the files of its release; the manifest's
+deviations say so. `<prog> abai config set
+autoupdate off`, or `ABAI_AUTOUPDATE=off` for one run, turns it off;
+`<prog> abai update` looks now. An installed copy is releases behind a link:
+
+```
+<dir>/<prog>/current -> 1.4.0
+<dir>/<prog>/1.4.0/bin/<prog>
+<dir>/<prog>/1.4.0/abaigram.yaml, abai/..., abai-release.json
+```
+
+The question to the source has 3 s, the downloads 120 s; a package is at
+most 200 MiB, and 1 GiB unpacked. Windows is not covered. A release:
+
+```
+abaikit-rs keygen                    # once
+cargo build --release
+abaikit-rs pack . --version 1.4.0    # on each target's machine
+abaikit-rs sign dist/*.tar.gz        # once, with every package in dist
+```
+
 ## Where this differs
 
 From the contract, on purpose:
@@ -155,13 +189,19 @@ From the contract, on purpose:
   and reads events only then.
 - Keys are in a file, not the system credential store.
 - `status` does not report the program's resource use.
+- An update keeps the release it came from and removes older ones, so a
+  process still running two updates later has lost its files.
 
 From the TypeScript harness:
 
 - No account logins, and two API shapes instead of every provider.
 - The model's answer is taken whole, not streamed.
-- The authoring tool is `abaikit-rs`, with `check` and `learnabai`
-  only: no `new`, `abaify` or `run`. It is not an abaigram itself.
+- The authoring tool is `abaikit-rs`, with `check`, `learnabai`, `pack`,
+  `keygen`, `pubkey` and `sign`: no `new`, `abaify` or `run`. It is not
+  an abaigram itself.
+- An update replaces nothing in place: releases sit side by side behind
+  a link, where the TypeScript pair has npm rewrite the package's
+  directory.
 - The MCP server must be attached to a program when it starts.
 - Running programs are listed in `~/.abai/run-rust/`.
 - Sidecar mode needs a Unix system.
@@ -171,6 +211,10 @@ From the TypeScript harness:
 ```
 abaikit-rs check <repo> [--level N] [--mode M] [--runs N] [--timeout S] [--json]
 abaikit-rs learnabai [--section ID] [--json] [--skill]
+abaikit-rs keygen [--key FILE]
+abaikit-rs pubkey [--key FILE]
+abaikit-rs sign [--key FILE] [--out DIR] PACKAGE...   (or sign --add [--key FILE] [--out DIR])
+abaikit-rs pack <repo> --version V [--bin FILE] [--harness FILE] [--out DIR]
 ```
 
 `check` gives a repository its conformance level (contract section 12)

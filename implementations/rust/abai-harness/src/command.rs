@@ -48,6 +48,7 @@ pub fn run(args: &[String]) -> i32 {
             cli::config_stdio(rest, program)
         }
         Some("doctor") => doctor(rest),
+        Some("update") => update(rest),
         Some(verb) => {
             eprintln!("abai-harness: unknown verb {verb}\n{USAGE}");
             2
@@ -276,6 +277,69 @@ fn program_flag(args: &[String]) -> (Option<&str>, &[String]) {
         [flag, name, rest @ ..] if flag == "--program" => (Some(name.as_str()), rest),
         _ => (None, args),
     }
+}
+
+/// `update --mode start|now|check --exe PATH`: the update of a program
+/// that links the stub alone, asked by its entry. The manifest comes on
+/// standard input and the answer goes out as one JSON line. This binary
+/// updates only the copy it came with: the program beside it.
+fn update(args: &[String]) -> i32 {
+    use abai_stub::link::UpdateMode;
+    let (mode, exe) = match args {
+        [m, mode, e, exe] if m == "--mode" && e == "--exe" => (mode.as_str(), PathBuf::from(exe)),
+        _ => {
+            eprintln!("abai-harness: update takes --mode start|now|check --exe PATH\n{USAGE}");
+            return 2;
+        }
+    };
+    let mode = match mode {
+        "start" => UpdateMode::Start,
+        "now" => UpdateMode::Now,
+        "check" => UpdateMode::Check,
+        other => {
+            eprintln!("abai-harness: update --mode is start, now or check (got {other})");
+            return 2;
+        }
+    };
+    let mut text = String::new();
+    let manifest: abai_stub::manifest::Manifest =
+        match std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|error| error.to_string())
+            .and_then(|_| serde_json::from_str(&text).map_err(|error| error.to_string()))
+        {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                eprintln!(
+                    "abai-harness: update: the manifest on standard input is not one: {error}"
+                );
+                return 2;
+            }
+        };
+    let own = std::env::current_exe()
+        .ok()
+        .map(|own| std::fs::canonicalize(&own).unwrap_or(own));
+    let beside = own.as_deref().and_then(Path::parent) == exe.parent();
+    let outcome = if beside {
+        let mut say = |line: &str| eprintln!("{line}");
+        crate::update::run(crate::update::Request {
+            manifest: &manifest,
+            exe: &exe,
+            mode,
+            env: &process_env,
+            now_ms: abai_stub::time::now_ms(),
+            timeouts: crate::update::Timeouts::default(),
+            say: &mut say,
+        })
+    } else {
+        crate::update::Outcome::Skipped {
+            reason: "the updater is not the one this copy came with".to_string(),
+        }
+    };
+    println!(
+        "{}",
+        json!({"status": outcome.status().as_str(), "line": outcome.line(&manifest.name)})
+    );
+    0
 }
 
 fn doctor(args: &[String]) -> i32 {

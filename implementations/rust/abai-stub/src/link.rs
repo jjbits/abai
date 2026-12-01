@@ -73,8 +73,18 @@ impl StubCore {
                     .ok()
                     .and_then(|cwd| crate::doctor::find_root(name, &cwd));
                 from_cwd.or_else(|| {
-                    let exe = std::env::current_exe().ok()?;
-                    crate::doctor::find_root(name, exe.parent()?)
+                    // an installed program is run through a link: the package is where the real file is
+                    // a checkout whose command is a link out of it is still found from the link
+                    let real = own_exe()?.to_path_buf();
+                    let exe = std::env::current_exe().unwrap_or_else(|_| real.clone());
+                    real.parent()
+                        .and_then(|dir| crate::doctor::find_root(name, dir))
+                        .or_else(|| {
+                            if real == exe {
+                                return None;
+                            }
+                            crate::doctor::find_root(name, exe.parent()?)
+                        })
                 })
             })
             .as_deref()
@@ -159,5 +169,116 @@ pub trait Embedded: Send + Sync {
     fn doctor(&self, core: Arc<StubCore>) -> Option<Vec<crate::doctor::DoctorCheck>> {
         let _ = core;
         None
+    }
+
+    /// Look for a newer release of the program and, unless the mode is
+    /// `Check`, install it over the installed copy `exe` belongs to
+    /// (section 4.6). `exe` is the program's own executable, links
+    /// resolved. None when this harness has no updater.
+    fn update(&self, core: Arc<StubCore>, mode: UpdateMode, exe: &Path) -> Option<UpdateOutcome> {
+        let _ = (core, mode, exe);
+        None
+    }
+}
+
+/// The program's own executable, links resolved, as it was when this was
+/// first asked: `Abaigram::new` asks. An installed program is run through
+/// a link that an update points at another release, so the path is taken
+/// once, at the start, and a running process keeps the release it started
+/// from.
+pub fn own_exe() -> Option<&'static Path> {
+    static OWN: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    OWN.get_or_init(|| {
+        let exe = std::env::current_exe().ok()?;
+        Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+    })
+    .as_deref()
+}
+
+/// How an update was asked for (section 4.6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateMode {
+    /// The gate found a check due at a start.
+    Start,
+    /// The person ran `abai update`: the switches and the daily limit do not apply.
+    Now,
+    /// `abai update --check`: report, install nothing.
+    Check,
+}
+
+/// How an update ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateStatus {
+    /// Nothing was asked of the source.
+    Skipped,
+    /// The source did not answer.
+    Offline,
+    /// Nothing newer is published.
+    Current,
+    /// `Check` only: a newer release is published.
+    Available,
+    Updated,
+    /// The release is not one to install: unsigned, or a signature or a hash that does not verify.
+    Refused,
+    /// The release could not be downloaded or installed.
+    Failed,
+}
+
+impl UpdateStatus {
+    /// The status as a word: `skipped`, `updated`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Skipped => "skipped",
+            Self::Offline => "offline",
+            Self::Current => "current",
+            Self::Available => "available",
+            Self::Updated => "updated",
+            Self::Refused => "refused",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// The status a word stands for.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "skipped" => Some(Self::Skipped),
+            "offline" => Some(Self::Offline),
+            "current" => Some(Self::Current),
+            "available" => Some(Self::Available),
+            "updated" => Some(Self::Updated),
+            "refused" => Some(Self::Refused),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
+/// What an update did, and the one line `abai update` prints for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateOutcome {
+    pub status: UpdateStatus,
+    pub line: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_statuses_round_trip() {
+        let all = [
+            UpdateStatus::Skipped,
+            UpdateStatus::Offline,
+            UpdateStatus::Current,
+            UpdateStatus::Available,
+            UpdateStatus::Updated,
+            UpdateStatus::Refused,
+            UpdateStatus::Failed,
+        ];
+        for status in all {
+            assert_eq!(UpdateStatus::parse(status.as_str()), Some(status));
+        }
+        assert_eq!(UpdateStatus::parse("Updated"), None);
+        assert_eq!(UpdateStatus::parse(""), None);
     }
 }

@@ -8,7 +8,9 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use abai_stub::declare::{INSTANTIATION_DEVIATIONS, SIDECAR_DEVIATION, THREAD_DEVIATION};
+use abai_stub::declare::{
+    INSTANTIATION_DEVIATIONS, SIDECAR_DEVIATION, THREAD_DEVIATION, UPDATE_DEVIATION,
+};
 use abai_stub::manifest::ABAIGRAMMAR_VERSION;
 use serde_json::{Map, Value, json};
 
@@ -41,7 +43,7 @@ fn place(name: &str) -> Option<String> {
         "deviations" => INSTANTIATION_DEVIATIONS
             .iter()
             .copied()
-            .chain([THREAD_DEVIATION, SIDECAR_DEVIATION])
+            .chain([THREAD_DEVIATION, SIDECAR_DEVIATION, UPDATE_DEVIATION])
             .map(|sentence| format!("- {sentence}"))
             .collect::<Vec<_>>()
             .join("\n"),

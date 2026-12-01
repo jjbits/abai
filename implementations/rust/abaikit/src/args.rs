@@ -4,13 +4,21 @@ use abai_stub::manifest::Mode;
 
 use crate::Failure;
 
-pub const USAGE: &str = "usage: abaikit-rs learnabai|check ...
+pub const USAGE: &str = "usage: abaikit-rs learnabai|check|keygen|pubkey|sign|pack ...
        abaikit-rs learnabai [--section <name>] [--json] [--skill] [--skill-dir <dir>]
        abaikit-rs check <repo> [--level <1-4>] [--mode <turns|thread|sidecar>] [--entry <cmd>] [--runs <n>] [--timeout <seconds>] [--json]
+       abaikit-rs keygen [--key <file>]
+       abaikit-rs pubkey [--key <file>]
+       abaikit-rs sign [--key <file>] [--out <dir>] <package>...
+       abaikit-rs sign --add [--key <file>] [--out <dir>]
+       abaikit-rs pack <repo> --version <version> [--bin <file>] [--harness <file>] [--out <dir>]
        abaikit-rs --version
 
 learnabai prints the guide for an agent that makes a Rust abaigram;
-check verifies a repository's conformance and needs no model.";
+check verifies a repository's conformance and needs no model;
+keygen makes the key that signs releases, and pubkey prints its public key;
+sign writes a release's SHA256SUMS and its signature, or adds one with --add;
+pack makes a release's package of a program for this machine.";
 
 /// `check`'s arguments.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,6 +46,38 @@ pub struct LearnArgs {
     pub skill_dir: Option<String>,
 }
 
+/// `keygen`'s and `pubkey`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct KeyArgs {
+    /// The key file, in place of the one in abai's home.
+    pub key: Option<String>,
+}
+
+/// `sign`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SignArgs {
+    pub key: Option<String>,
+    /// Where `SHA256SUMS` and `SHA256SUMS.sig` are.
+    pub out: Option<String>,
+    /// Add a signature to an existing `SHA256SUMS.sig`.
+    pub add: bool,
+    pub packages: Vec<String>,
+}
+
+/// `pack`'s arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PackArgs {
+    pub repo: String,
+    /// Three numbers, `1.4.0`.
+    pub version: String,
+    /// The program file, in place of `target/release/<name>`.
+    pub bin: Option<String>,
+    /// The harness binary of a sidecar program.
+    pub harness: Option<String>,
+    /// The directory the package is written to, in place of `<repo>/dist`.
+    pub out: Option<String>,
+}
+
 /// One invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Parsed {
@@ -45,6 +85,10 @@ pub enum Parsed {
     Version,
     Learnabai(LearnArgs),
     Check(CheckArgs),
+    Keygen(KeyArgs),
+    Pubkey(KeyArgs),
+    Sign(SignArgs),
+    Pack(PackArgs),
 }
 
 /// The positionals, and each flag with its value if it takes one.
@@ -110,6 +154,30 @@ fn positive(value: &str, flag: &str) -> Result<u64, Failure> {
         Ok(n) if n > 0 => Ok(n),
         _ => Err(Failure::usage(format!("{flag} needs a positive integer"))),
     }
+}
+
+/// Whether a version is three numbers with no leading zeros: `1.4.0`.
+pub fn is_release_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts.iter().all(|part| {
+            !part.is_empty()
+                && part.bytes().all(|b| b.is_ascii_digit())
+                && (*part == "0" || !part.starts_with('0'))
+        })
+}
+
+/// `keygen`'s or `pubkey`'s arguments: `--key` and nothing else.
+fn key_args(verb: &str, rest: &[String]) -> Result<KeyArgs, Failure> {
+    let (positionals, flags) = scan(verb, rest, &["--key"], &[])?;
+    if let Some(stray) = positionals.first() {
+        return Err(Failure::usage(format!("unexpected argument {stray}")));
+    }
+    let mut args = KeyArgs::default();
+    for (_, value) in flags {
+        args.key = value.map(str::to_string);
+    }
+    Ok(args)
 }
 
 /// Parse the arguments after the binary's name.
@@ -198,6 +266,66 @@ pub fn parse(argv: &[String]) -> Result<Parsed, Failure> {
                 }
             }
             Ok(Parsed::Check(args))
+        }
+        "keygen" => Ok(Parsed::Keygen(key_args(verb, rest)?)),
+        "pubkey" => Ok(Parsed::Pubkey(key_args(verb, rest)?)),
+        "sign" => {
+            let (positionals, flags) = scan(verb, rest, &["--key", "--out"], &["--add"])?;
+            let mut args = SignArgs {
+                packages: positionals.iter().map(|p| p.to_string()).collect(),
+                ..SignArgs::default()
+            };
+            for (name, value) in flags {
+                match name {
+                    "--key" => args.key = value.map(str::to_string),
+                    "--out" => args.out = value.map(str::to_string),
+                    _ => args.add = true,
+                }
+            }
+            if args.add {
+                if let Some(stray) = args.packages.first() {
+                    return Err(Failure::usage(format!(
+                        "sign --add takes no package (unexpected argument {stray})"
+                    )));
+                }
+            } else if args.packages.is_empty() {
+                return Err(Failure::usage("sign needs at least one package"));
+            }
+            Ok(Parsed::Sign(args))
+        }
+        "pack" => {
+            let (positionals, flags) = scan(
+                verb,
+                rest,
+                &["--version", "--bin", "--harness", "--out"],
+                &[],
+            )?;
+            let repo = match positionals.as_slice() {
+                [] => return Err(Failure::usage("pack needs a repository")),
+                [repo] => repo.to_string(),
+                [_, stray, ..] => {
+                    return Err(Failure::usage(format!("unexpected argument {stray}")));
+                }
+            };
+            let mut args = PackArgs {
+                repo,
+                ..PackArgs::default()
+            };
+            for (name, value) in flags {
+                let value = value.map(str::to_string);
+                match name {
+                    "--version" => args.version = value.unwrap_or_default(),
+                    "--bin" => args.bin = value,
+                    "--harness" => args.harness = value,
+                    _ => args.out = value,
+                }
+            }
+            if !is_release_version(&args.version) {
+                return Err(Failure::usage(
+                    "pack --version takes a version such as 1.4.0",
+                ));
+            }
+            Ok(Parsed::Pack(args))
         }
         other => Err(Failure::usage(format!("unknown verb {other}"))),
     }
@@ -305,5 +433,62 @@ mod tests {
             "--skill-dir needs --skill"
         );
         assert_eq!(usage(&["learnabai", "x"]), "unexpected argument x");
+    }
+
+    #[test]
+    fn keygen_pubkey_and_sign_take_their_flags() {
+        assert_eq!(
+            parsed(&["keygen", "--key", "k"]),
+            Ok(Parsed::Keygen(KeyArgs {
+                key: Some("k".to_string())
+            }))
+        );
+        assert_eq!(parsed(&["pubkey"]), Ok(Parsed::Pubkey(KeyArgs::default())));
+        assert_eq!(usage(&["pubkey", "x"]), "unexpected argument x");
+        assert_eq!(
+            parsed(&["sign", "a.tar.gz", "--out=d", "b.tar.gz"]),
+            Ok(Parsed::Sign(SignArgs {
+                key: None,
+                out: Some("d".to_string()),
+                add: false,
+                packages: vec!["a.tar.gz".to_string(), "b.tar.gz".to_string()],
+            }))
+        );
+        assert_eq!(usage(&["sign"]), "sign needs at least one package");
+        assert!(matches!(
+            parsed(&["sign", "--add"]),
+            Ok(Parsed::Sign(SignArgs { add: true, .. }))
+        ));
+        assert!(usage(&["sign", "--add", "a"]).contains("takes no package"));
+    }
+
+    #[test]
+    fn pack_takes_a_repository_and_a_version() {
+        assert_eq!(
+            parsed(&[
+                "pack",
+                ".",
+                "--version",
+                "1.4.0",
+                "--bin",
+                "b",
+                "--out",
+                "o"
+            ]),
+            Ok(Parsed::Pack(PackArgs {
+                repo: ".".to_string(),
+                version: "1.4.0".to_string(),
+                bin: Some("b".to_string()),
+                harness: None,
+                out: Some("o".to_string()),
+            }))
+        );
+        let bad = "pack --version takes a version such as 1.4.0";
+        for version in ["1.4", "01.4.0", "1.4.0-rc.1", "1..0", "a.b.c"] {
+            assert_eq!(usage(&["pack", ".", "--version", version]), bad);
+        }
+        assert_eq!(usage(&["pack", "."]), bad);
+        assert_eq!(usage(&["pack"]), "pack needs a repository");
+        assert!(is_release_version("0.10.0"));
     }
 }

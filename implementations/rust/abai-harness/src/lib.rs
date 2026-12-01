@@ -4,6 +4,7 @@
 //! `spec/abaigrammar.md` at the repository root.
 
 pub mod agent;
+pub mod archive;
 pub mod attention;
 pub mod cli;
 #[cfg(unix)]
@@ -25,6 +26,7 @@ pub mod sidecar;
 pub mod terminal;
 mod thread;
 pub mod tools;
+pub mod update;
 
 // The audit log and the clock are the stub's: its null harness writes the log too.
 pub use abai_stub::{audit, time};

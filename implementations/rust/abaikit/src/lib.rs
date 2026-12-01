@@ -3,6 +3,9 @@
 //! `check` verifies a repository's conformance level (contract section
 //! 12) with the stub's null harness, so it needs no model. `learnabai`
 //! prints the guide a coding agent follows to make a Rust abaigram.
+//! `keygen`, `pubkey` and `sign` make the key that signs a program's
+//! releases and a release's signed `SHA256SUMS`; `pack` makes a release's
+//! package for this machine (contract section 4.6).
 //!
 //! The tool reaches a program only through its manifest's entry and its
 //! `check.run`, as command lines run by the shell in the repository.
@@ -13,6 +16,9 @@ pub mod check;
 #[cfg(unix)]
 pub mod command;
 pub mod learnabai;
+#[cfg(unix)]
+pub mod pack;
+pub mod sign;
 pub mod subject;
 
 use std::io::Write;
@@ -112,6 +118,15 @@ pub fn run(argv: &[String], io: &mut Io<'_>) -> u8 {
         #[cfg(not(unix))]
         Parsed::Check(_) => Err(Failure::Other(
             "check needs a Unix system in this build".to_string(),
+        )),
+        Parsed::Keygen(args) => sign::run_keygen(&args, io),
+        Parsed::Pubkey(args) => sign::run_pubkey(&args, io),
+        Parsed::Sign(args) => sign::run_sign(&args, io),
+        #[cfg(unix)]
+        Parsed::Pack(args) => pack::run_pack(&args, io),
+        #[cfg(not(unix))]
+        Parsed::Pack(_) => Err(Failure::Other(
+            "pack needs a Unix system in this build".to_string(),
         )),
     });
     match result {

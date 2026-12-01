@@ -209,7 +209,7 @@ describe("the MCP server's protocol", () => {
 		expect(known.result).toMatchObject({
 			protocolVersion: "2024-11-05",
 			capabilities: { tools: {} },
-			serverInfo: { name: MCP_SERVER_NAME, version: "0.2.0" },
+			serverInfo: { name: MCP_SERVER_NAME, version: "0.3.0" },
 		});
 		expect((known.result as { instructions: string }).instructions).toContain("abai_wait");
 		expect((known.result as { instructions: string }).instructions).toContain("mcpy");

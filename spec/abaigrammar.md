@@ -51,6 +51,8 @@ Language instantiations implement this contract. They do not reinterpret it.
 | policy | The abaigrammer's rules on what the agent may do without asking. |
 | attention | What wakes the agent. |
 | safepoint | A point where the program has agreed the stub may run queued work on its behalf. |
+| release | A published version of a program: its packages, with the list of their hashes and its signature (section 4.6). |
+| installed copy | A program a person installed from a release, as opposed to a source checkout. Only an installed copy updates itself. |
 
 ## 3. Principles
 
@@ -122,8 +124,8 @@ The program gives three things:
   (sections 8 and 10).
 
 The library gives everything else: the agent loop, the model connection,
-the user channel, attention, audit, machine-level configuration, and the
-standard entry.
+the user channel, attention, audit, machine-level configuration, the
+standard entry, and updating (section 4.6).
 
 ### 4.3 Touchpoints
 
@@ -190,6 +192,8 @@ the agent without knowing the program:
 <prog> abai manifest         print the effective manifest
 <prog> abai mcp              serve the agent's tools to an MCP client over
                              stdio; the client's agent is the program's
+<prog> abai update [--check] look for a newer release now and install it;
+                             --check only reports (section 4.6)
 ```
 
 Overhead is measured by `abaikit check` (section 11.6), not by `doctor`,
@@ -222,7 +226,8 @@ Harness selection is a separate variable, `ABAI_HARNESS`, read only by
 `abaikit check` runs: unset means the real harness; `off` makes every
 attach fail at once; `null` attaches the passive null harness at startup;
 `exercise` attaches the active null harness at startup. It never changes
-the execution mode. Under turns or thread
+the execution mode. Under `off`, `null` and `exercise` no update is
+checked for or installed (section 4.6). Under turns or thread
 mode, `<prog> abai` runs the session in-process. Under sidecar mode it
 connects to a running harness or spawns one, in attach form
 (section 6.3).
@@ -238,6 +243,135 @@ means then. An MCP client is a user channel: it puts each tool call to the
 person before it runs, or runs it under an allowance the person gave
 beforehand; a harness serving such a client treats the client's permission
 decision as the person's consent.
+
+### 4.6 Updating
+
+A program that declares `update` in its manifest (section 7) replaces
+itself with a newer release when it starts. A program that does not
+declare it is never checked. A release is a published version of the
+program; an installed copy is one a person installed from a release, as
+opposed to a source checkout.
+
+These starts check: a plain `<prog> ARGS`, and the entry's `abai`
+(session), `install`, `mcp` and `run`. The entry's `manifest`, `doctor`
+and `config` do not. A process that a sidecar launch handed a connection
+does not check: the `run` that started it did.
+
+The gate. The stub decides first whether a check is due. It makes no
+network call and loads no harness code. On a plain start it runs where
+the program hands its arguments to the standard entry, the first thing
+in `main()`. It tests these in order and stops at the first that holds;
+no check is made when:
+
+1. the manifest declares no `update`;
+2. `ABAI_HARNESS` is `off`, `null` or `exercise`;
+3. `ABAI_AUTOUPDATE` is `off` (any other value is ignored);
+4. `ABAI_UPDATED` names this run: it is `<name>:<pid>`, with the
+   program's name and the process id of this process or of its parent.
+   Step 9 below sets it for the run it starts. A program that run starts
+   later inherits the variable, is not named by it, and checks;
+5. the file `update/<name>.json` under the machine configuration
+   directory holds, as `due`, a time less than 24 hours in the past. A
+   missing or unreadable file, or a time in the future, means a check is
+   due.
+
+When a check is due the stub writes the present time to that file as
+`due`, keeping what else is in it, and hands over to the harness. When it cannot write the file, no check is
+made. So a program that declares `update` reads one small file at a
+start, and at most once a day it loads the harness's updater.
+
+The handover is not an attach. It needs no model and no content, and it
+leaves the program unattached. The update is done only by the harness
+that came with the installed copy, never by one found elsewhere on the
+machine.
+
+The update. The harness does the rest:
+
+1. It stops when the machine configuration turns updates off (or cannot
+   be read), when this copy of the program is not an installed one, when
+   this user cannot write the copy, or when another start of the program
+   holds the update lock. A copy it cannot recognize as installed is
+   treated as a source checkout and is never replaced. A lock left by a
+   start that died expires. It never asks for more rights than the
+   person's.
+2. It asks the manifest's `source` for its releases and takes the
+   published one with the highest version that is neither a draft nor a
+   pre-release. At a start the question has 3 seconds. No answer, or any
+   failure, ends the check silently and the program runs as it is.
+3. It goes on only when that release's version is higher than the
+   installed one. An update never installs a lower or an equal version,
+   and never a pre-release.
+4. It works out the name of the package for this program, this version
+   and this machine itself; it does not take the name from the source.
+5. It downloads the release's `SHA256SUMS` and `SHA256SUMS.sig`, and
+   verifies a signature in `SHA256SUMS.sig` against the keys in the
+   installed manifest. It finds the one line of `SHA256SUMS` that names
+   the package. A release with no signature, with none that verifies,
+   with no such line or more than one, is refused, and its package is not
+   downloaded.
+6. It downloads the package and compares its hash with that line. Then it
+   reads what the package says it is: the program's name and the
+   release's version, or the release is refused. Every request of steps 2
+   to 6 stays on the origin of `source` (its scheme, host and port); a
+   redirect to another origin is a failure. The downloads have a time
+   limit and a size limit the instantiation states.
+7. It installs the package in place of the installed copy, then reads the
+   installed version back: it must be the release's.
+8. It writes one audit line (section 10) and tells the person on standard
+   error, in one line before the install and one after it. A refused
+   release, and a download or an install that failed, get one audit line
+   and one line on standard error saying why. A release that is not newer is not a
+   refusal and is not recorded.
+9. It runs the same command line again with `ABAI_UPDATED` set, now on
+   the new release, with the same standard input, output and error, and
+   ends with that run's exit code.
+
+Because the package's name carries the program's name and the version,
+the signature covers the line that names it, and the package is asked
+what it is, a signed older release served again under a higher version
+is refused, as is a release of another program signed with the same key.
+The signature covers the package. What an instantiation's installer
+fetches besides, such as a package's dependencies, it says in
+`deviations`.
+
+A failure at any step leaves the installed release in place, and the
+program runs as it is. The update happens before the program's own work
+begins. A process that has begun its work is never restarted by an
+update: its next start runs the new release. An instantiation that
+cannot keep a running process on the files it started with, or cannot
+undo an install that was interrupted, says so in `deviations`.
+
+No one is asked. Installing an update is not an act of the agent and has
+no policy; the person's switch is the machine configuration's `autoupdate`
+(section 9), on unless turned off, and `ABAI_AUTOUPDATE=off` for one run.
+
+`<prog> abai update` checks now. It ignores `autoupdate`,
+`ABAI_AUTOUPDATE` and the 24 hours, and nothing else: it does nothing
+under `ABAI_HARNESS=off`, `null` or `exercise`, and it never replaces a
+source checkout. It prints what it found or why it failed, does not run
+itself again, and exits 0 when the program is current or was updated,
+non-zero otherwise. With no `update` declared it says so and exits
+non-zero. `--check` prints the installed and the latest version, installs
+nothing and records nothing; it exits 0 when the source answered.
+
+A release. Besides its packages, a release carries two files.
+`SHA256SUMS` has one line per package: 64 lowercase hexadecimal digits,
+two spaces, the package's file name with no path. `SHA256SUMS.sig` has
+one signature per line: the standard padded base64 of a 64-byte ed25519
+signature of the bytes of `SHA256SUMS`. A release is accepted when any
+line verifies under any installed key, so a release can be signed with
+the old key and the new one while keys change. A key is the standard
+padded base64 of the 32-byte public key after `ed25519:`.
+
+Versions are three numbers, `1.4.0`; a leading `v` on a release's tag is
+dropped. They are compared number by number. A version with a
+pre-release suffix (`1.4.0-rc.1`) is lower than the same numbers without
+one. A version that does not parse is never installed.
+
+The harness comes with the program's package and is not released or
+updated on its own. The form of a package, where the installed version
+is read from, how an installed copy is recognized and replaced, and how
+a source is asked for its releases are the instantiation's (section 14).
 
 ## 5. Channels
 
@@ -266,8 +400,9 @@ Common rules:
   sidecar mode it is a shared memory segment the stub maps at startup; the
   stub also creates its listening endpoint and one receiving thread, which
   blocks on that endpoint until a harness connects. The mapping, the
-  endpoint, and the parked thread are the stub's only startup costs, and
-  they are made only when the selected mode is sidecar. Cells always live
+  endpoint, and the parked thread are the stub's only startup costs
+  besides the gate of section 4.6, and they are made only when the
+  selected mode is sidecar. Cells always live
   in the region, attached or not, so a harness that attaches late sees
   every value the program has written.
 - **Attached** means: in turns mode, the in-process harness has been
@@ -716,24 +851,23 @@ policy:
 network:                   # optional: the agent may be a member of an agent network
   required: false          # true: a run with no membership attaches no agent
   doc: "..."               # how members of the network relate to this program's own names
+update:                    # optional: the program updates itself from here at start (section 4.6)
+  source: "https://git.example.com/owner/<prog>"   # where its releases are published
+  keys: ["ed25519:<base64 public key>"]            # a release must be signed by one of these
 audit:
   path: ./abai-audit.log
 deviations: []             # optional: where the instantiation departs from this contract, one sentence each
 ```
 
-`network` says the program's agent may meet the agents of other programs
-on a network. Its `doc` is what the agent reads to connect the members it
-sees to the program's own names and events; for a game it might say that
-a member's name is a ship's callsign. A message from a member reaches the
-agent as the event `abai.net.message`, with the sender's name as the
-network's authority issued it; the agent sends to a member by that name
-through the harness's send tool; both are audited (section 10). The
-contract stops there: which network layer, how a run becomes a member,
-how members are named and the envelope a message travels in are the
-instantiation's (section 14); what the agents say to each other is the
-program's content. `required` binds the real harness only: the null
-harness attaches regardless, and no conformance level needs a network
-(section 12).
+`update` says where the program's releases are published and whose
+signature makes one acceptable (section 4.6). `source` is the address of
+the program's repository, written as it is reached,
+`https://<host>/<owner>/<name>`; plain `http` only on the loopback
+interface, for tests. `keys` lists at least one ed25519 public key, and a
+release signed by any of them is accepted. A new key is added one release
+before the old one is dropped: the keys an installed release declares
+judge the release that replaces it, so an installed copy that never ran
+the release in between cannot follow.
 
 An example with one of each declaration:
 
@@ -821,6 +955,13 @@ credentials in the operating system's credential store where one exists,
 or in a permission-restricted file otherwise. `<prog> abai config` edits it
 and the online half of `<prog> abai doctor` verifies it.
 
+The same configuration holds `autoupdate`, the person's switch for
+section 4.6: on unless set off, for every abaigram on the machine. The
+offline half of `doctor` validates the manifest's `update`; the online
+half reports `autoupdate`, the source, the installed version and the last
+check. None of these is a failed check, except an `update` that does not
+validate.
+
 The manifest may state constraints the model must meet, such as tool use.
 `doctor` checks them online. Nothing in conformance (section 12) requires
 a model.
@@ -865,7 +1006,10 @@ The audit log records every knob write with its outcome, capability call,
 decision answer with its source and reason, turn with its outcome,
 lifecycle operation, and message sent to or received from a member of the
 run's network with that member's name, with timestamps and the agent's
-stated reason. Its location is declared in the manifest. While no harness is attached the
+stated reason. It also records every update installed, every release
+refused and every update that failed (section 4.6), with the two
+versions and the reason. Its location is
+declared in the manifest. While no harness is attached the
 stub keeps only counters: one per decision and per turn, incremented once
 per defaulted decision or skipped turn, and one for mode fallback at
 startup. The next harness to attach reads the counters, resets them, and
@@ -896,10 +1040,18 @@ measure.
 | `decide`, `turn` | one load of the attached flag, one atomic increment |
 
 Nothing else runs. Registration at startup is static data. Setting up the
-region at startup is the only startup cost: nothing in-process; in sidecar
+region, and the gate of section 4.6 for a program that declares `update`,
+are the only startup costs. For the region: nothing in-process; in sidecar
 mode one mapping of a small shared segment, one listening endpoint, and
 one receiving thread that blocks until a harness connects. The stub
-initiates an attach only at the five places of section 4.3.
+initiates an attach only at the five places of section 4.3. A program
+that declares `update` adds the gate of section 4.6 to its start: one
+read of a small file, and at most once a day the check itself, before the
+program's work begins. The check may hold the start for the 3 seconds
+of its question, and for the download and the install when there is a
+newer release. A program that does not declare it adds nothing. The gate
+is outside the rows measured in section 11.6, whose runs all set
+`ABAI_HARNESS`; an instantiation states what it costs.
 `ABAI_HARNESS=off` makes every attach fail at once, which is how the
 unattached state is forced for measurement. An instantiation may
 additionally offer a build-time switch that compiles the stub out
@@ -953,7 +1105,8 @@ contains: the registry of declarations; the region, with its cells, event
 ring, reply slots, arena, parked flag, and counters; a transport client
 and a minimal encoder for the wire format of section 14; harness discovery
 and spawning, which reads the machine configuration; the standard entry's
-`manifest` and offline `doctor`; and the safepoint queue. In turns and
+`manifest` and offline `doctor`; the update gate of section 4.6; and the
+safepoint queue. In turns and
 thread modes the harness is in-process, and its footprint is the price of
 the mode.
 
@@ -1003,7 +1156,9 @@ out what observation costs across the transport, and the report says so.
 ## 12. Conformance
 
 Conformance has two axes: a level, and the set of supported modes. No
-level requires a model; every check runs against the null harness.
+level requires a model; every check runs against the null harness. No
+level exercises `update`, and no run of `check` checks for or installs
+one.
 
 | Level | Name | Requires |
 |---|---|---|
@@ -1121,7 +1276,12 @@ an agent drives from outside, are subcommands only.
 - Whether a language's stub is native or a binding over a shared core.
 - Which model providers the harness supports, and whether one is bundled.
 - The terminal interface of `session`.
-- Packaging and distribution of the harness binary.
+- Packaging and distribution of the harness binary, beyond what section
+  4.6 fixes: the harness that updates a program is the one in its package.
+- The form of a release's package, which package suits a machine, where
+  the installed version is read from, how an installed copy is recognized
+  and replaced, how a source is asked for its releases, and the limits on
+  a download (section 4.6).
 - The reference machine for 11.6.
 - The form of the report the null harness gives at exit, and how `check`
   reads it; a checker judges programs of its own instantiation.

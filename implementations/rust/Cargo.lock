@@ -7,7 +7,10 @@ name = "abai-harness"
 version = "0.1.0"
 dependencies = [
  "abai-stub",
+ "base64",
+ "flate2",
  "libc",
+ "ring",
  "serde",
  "serde_json",
  "ureq",
@@ -26,8 +29,11 @@ dependencies = [
 name = "abaikit"
 version = "0.1.0"
 dependencies = [
+ "abai-harness",
  "abai-stub",
+ "base64",
  "libc",
+ "ring",
  "serde",
  "serde_json",
 ]

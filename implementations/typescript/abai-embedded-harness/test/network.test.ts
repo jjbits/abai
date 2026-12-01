@@ -788,6 +788,61 @@ describe("connectNetwork across attaches", () => {
 		expect(await stopped(spawned[0])).toBe(true);
 	});
 
+	test("a failed reattach stops the mail loops of the network it does not hand back", async () => {
+		const { alpha, spawn, spawned } = await overlayWithWorld();
+		// the shared per-program directory: its daemon stays, so only the stop ends the reading
+		const env = { ABAI_HOME: scratch(), ABAI_AIIP_BIN: "/opt/aiip" };
+		const first = await connectNetwork({
+			env: { ...env, ABAI_NET_TOKEN: (await alpha.invite("world", "beta")).token },
+			program: "netty",
+			declared: { doc: DOC },
+			spawn,
+			note,
+		});
+		const run = first.network as RunNetwork;
+		run.startMail(() => {});
+		expect(run.mail.active).toHaveLength(1);
+		await run.daemon.client.leave("world");
+		const again = await connectNetwork({ env, program: "netty", declared: { doc: DOC }, current: run, spawn, note });
+		expect(again.network).toBeUndefined();
+		expect(again.absent).toMatch(/no membership in/);
+		expect(run.mail.running).toBe(false);
+		expect(spawned[0]?.running).toBe(true);
+	});
+
+	test("a program with no name and no ABAI_NET_DIR has no network, with the reason", async () => {
+		const env = { ABAI_HOME: scratch(), ABAI_AIIP_BIN: "/opt/aiip" };
+		const notes: string[] = [];
+		const outcome = await connectNetwork({
+			env,
+			program: "",
+			declared: { doc: DOC },
+			note: (text) => notes.push(text),
+		});
+		expect(outcome.network).toBeUndefined();
+		expect(outcome.absent).toBe("the program has no name to keep its network under; set ABAI_NET_DIR");
+		expect(notes).toEqual([`# network: none (${outcome.absent})`]);
+		await expect(connectNetwork({ env, program: "", declared: { required: true, doc: DOC }, note })).rejects.toThrow(
+			/the program requires a network: the program has no name/,
+		);
+	});
+
+	test("a configuration that cannot be read is the reason for no network, not a thrown attach", async () => {
+		const home = scratch();
+		writeFileSync(join(home, "config.json"), "{ not json");
+		const env = { ABAI_HOME: home, ABAI_NET_TOKEN: "x" };
+		const outcome = await connectNetwork({ env, program: "netty", declared: { doc: DOC }, note });
+		expect(outcome.absent).toBe("config.json is not valid JSON");
+		// the environment names the binary: the configuration is not read, and the run goes on to the daemon
+		const named = await connectNetwork({
+			env: { ...env, ABAI_AIIP_BIN: "/nonexistent/aiip" },
+			program: "netty",
+			declared: { doc: DOC },
+			note,
+		});
+		expect(named.absent).not.toBe("config.json is not valid JSON");
+	});
+
 	test("abai_peers follows a membership change made outside the run; the prompt's snapshot stands", async () => {
 		const { alpha, spawn } = await overlayWithWorld();
 		const a = join(scratch(), "a");

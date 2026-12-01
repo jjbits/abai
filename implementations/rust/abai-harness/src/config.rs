@@ -125,6 +125,27 @@ impl Config {
         }
     }
 
+    /// Whether an abaigram may update itself at start (section 4.6): on
+    /// unless the configuration says otherwise. The person's switch never
+    /// fails open: a stored value that is not `true` reads as off.
+    pub fn autoupdate(&self) -> bool {
+        match self.fields.get("autoupdate") {
+            None => true,
+            Some(value) => *value == Value::Bool(true),
+        }
+    }
+
+    /// Store `autoupdate` as a JSON boolean.
+    pub fn set_autoupdate(&mut self, on: bool) {
+        self.fields
+            .insert("autoupdate".to_string(), Value::Bool(on));
+    }
+
+    /// Remove `autoupdate`: it is on again.
+    pub fn unset_autoupdate(&mut self) {
+        self.fields.remove("autoupdate");
+    }
+
     pub fn as_value(&self) -> Value {
         Value::Object(self.fields.clone())
     }
@@ -496,6 +517,60 @@ mod tests {
             serde_json::json!({"other": "o", "k": "v"})
         );
         assert!(value.get("aiip").is_none());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn autoupdate_reads_off_unless_absent_or_true() {
+        assert!(Config::default().autoupdate());
+        for (stored, on) in [
+            (Value::Bool(true), true),
+            (Value::Bool(false), false),
+            (serde_json::json!("off"), false),
+            (serde_json::json!("on"), false),
+            (serde_json::json!(0), false),
+            (Value::Null, false),
+        ] {
+            let mut fields = Map::new();
+            fields.insert("autoupdate".to_string(), stored.clone());
+            assert_eq!(Config { fields }.autoupdate(), on, "{stored}");
+        }
+    }
+
+    #[test]
+    fn autoupdate_is_set_and_unset_keeping_unknown_fields() {
+        let dir = scratch("config-autoupdate");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(CONFIG_FILE), r#"{"rust_harness":{"x":1}}"#).unwrap();
+        let mut config = load_config(&dir).unwrap();
+        config.set_autoupdate(false);
+        save_config(&dir, &config).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert!(!loaded.autoupdate());
+        assert_eq!(loaded.as_value()["autoupdate"], Value::Bool(false));
+        assert_eq!(
+            loaded.as_value()["rust_harness"],
+            serde_json::json!({"x": 1})
+        );
+
+        let mut config = loaded;
+        config.set_autoupdate(true);
+        save_config(&dir, &config).unwrap();
+        assert_eq!(
+            load_config(&dir).unwrap().as_value()["autoupdate"],
+            Value::Bool(true)
+        );
+
+        let mut config = load_config(&dir).unwrap();
+        config.unset_autoupdate();
+        save_config(&dir, &config).unwrap();
+        let loaded = load_config(&dir).unwrap();
+        assert!(loaded.autoupdate());
+        assert!(loaded.as_value().get("autoupdate").is_none());
+        assert_eq!(
+            loaded.as_value()["rust_harness"],
+            serde_json::json!({"x": 1})
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 

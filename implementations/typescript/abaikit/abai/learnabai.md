@@ -151,6 +151,10 @@ export const app = createAbaigram(
 			doc: "Members are other job queues of this fleet; a member's name is its host name.",
 			required: false,                      // true: a run with no membership attaches no agent
 		},
+		update: {                               // optional: the program updates itself at start
+			source: "https://git.gearedagents.com/abaigrams/myprog", // where its releases are published
+			keys: ["ed25519:..."],                // what `abaikit keygen` printed: a release must be signed by one
+		},
 	},
 	// the directory holding abaigram.yaml and abai/: one level up from src/abai.ts and from dist/abai.js;
 	// count the levels from the built file if the build nests deeper (dist/src/abai.js is two)
@@ -244,6 +248,7 @@ The verbs the entry serves:
 <prog> abai doctor           offline: manifest, entry, content, modes; online: the model
 <prog> abai manifest         print the effective manifest
 <prog> abai mcp              serve the agent's tools to an MCP client over stdio
+<prog> abai update [--check] look for a newer release now and install it; --check only reports
 ```
 
 The manifest exists twice and must agree: in code (the source of truth at
@@ -509,11 +514,42 @@ The audit log (`audit.path` in the manifest; default
 `~/.abai/audit/<name>.jsonl`) records every act of control with its
 reason, consent and outcome. Read it when you wonder what the agent did.
 
+Releases and updates. A program that declares `update` looks at its
+source when it starts, at most once a day: a plain start and the entry's
+session, `install`, `mcp` and `run` do, and nothing is asked of the
+person. When the source has a higher version, signed by a key the
+installed manifest declares, the harness installs it over the installed
+copy and the same command line runs again on the new release; any failure
+leaves the installed release and the program runs as it is. The switch is
+the person's: `<entry> config set autoupdate off` for the machine,
+`ABAI_AUTOUPDATE=off` for one run. `<entry> update` looks now, and
+`<entry> doctor` says what the state is. Only an installed copy updates
+(a global `npm install`), never a checkout. So the program hands its
+arguments to `runEntry` before its own work: what it opened before that
+is opened again by the new release.
+
+A release is made in this order, and published where `update.source`
+points (a release of a Forgejo repository, tagged `v<version>`):
+
+```
+abaikit keygen                       # once: keep the key; its ed25519:... line goes in update.keys
+npm ci                               # the dependencies as the lockfile has them
+npm pack                             # <name>-<version>.tgz, at the version package.json declares
+abaikit sign <name>-<version>.tgz    # writes SHA256SUMS and SHA256SUMS.sig beside it
+```
+
+The three files are the release's assets. The package carries its
+dependencies, the stub and the harness among them: `package.json` says
+`"bundleDependencies": true`, so `npm pack` puts `node_modules` inside
+it, and an update installs it with no request to a registry. What runs
+is what was signed; a release that names a dependency it does not carry
+is refused by every installed copy.
+
 ## 7. Where this instantiation departs from the contract (deviations)
 
 The first four are in every manifest this stub writes, the fifth when
-`thread` is declared and the last when `sidecar` is, so an agent reading
-the manifest sees them too:
+`thread` is declared, the sixth when `sidecar` is and the last when
+`update` is, so an agent reading the manifest sees them too:
 
 {{deviations}}
 
@@ -544,3 +580,9 @@ the manifest sees them too:
 - Never make `check.run` depend on the network, credentials, or state it
   does not create itself.
 - Never touch `node_modules`, build output, or files `.gitignore` names.
+- Never publish a release without its `SHA256SUMS` and `SHA256SUMS.sig`,
+  or one whose package does not carry its dependencies
+  (`"bundleDependencies": true`): an installed copy refuses it.
+- Never lose the signing key, and never drop a key from `update.keys`
+  before a release signed by the new one has been installed everywhere:
+  an installed copy accepts only what its own declared keys signed.
