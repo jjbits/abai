@@ -646,6 +646,23 @@ describe("the sidecar endpoint: decisions, turns, touchpoints", () => {
 		});
 	});
 
+	test("a hook carries the decision's content file only when the program has one", async () => {
+		const prog = await program();
+		writeFileSync(join(prog.dir, "abai", "turns", "on_backlog.md"), "Scale up only when the batch is large.\n");
+		const k1 = await connect(prog.endpoint.socketPath);
+		expect((await k1.request({ type: "claim_hooks", hooks: ["on_backlog", "on_input"] })).success).toBe(true);
+		const backlog = prog.app.decide<string>("on_backlog", { depth: 9, workers: 2 });
+		const withContent = await k1.next((l) => l.type === "hook" && l.hook === "on_backlog");
+		expect(withContent.content).toBe("Scale up only when the batch is large.\n");
+		k1.send({ type: "hook_response", id: withContent.id, result: "wait", reason: "fine" });
+		expect(await backlog).toBe("wait");
+		const input = prog.app.decide("on_input", { text: "hi" });
+		const without = await k1.next((l) => l.type === "hook" && l.hook === "on_input");
+		expect("content" in without).toBe(false);
+		k1.send({ type: "hook_response", id: without.id, result: { action: "go" }, reason: "fine" });
+		expect(await input).toEqual({ action: "go" });
+	});
+
 	test("a claim's shorter wait applies the default and tells the claimant; three timeouts release its claims", async () => {
 		const prog = await program();
 		const k1 = await connect(prog.endpoint.socketPath);

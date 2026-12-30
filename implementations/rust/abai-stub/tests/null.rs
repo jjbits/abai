@@ -181,8 +181,23 @@ fn the_passive_form_is_attached_from_the_start_and_drives_nothing() {
     assert_eq!(lines[0]["act"], "decision");
     assert_eq!(lines[0]["outcome"], "default");
     assert_eq!(lines[0]["cause"], "answered");
-    assert_eq!(lines[0]["value"], "stop");
+    assert_eq!(lines[0]["value"], json!({"option": "stop"}));
+    let keys =
+        |line: &Value| -> Vec<String> { line.as_object().unwrap().keys().cloned().collect() };
+    // the null harness is in the program: its pid, and a direct connection
+    assert_eq!(
+        keys(&lines[0]),
+        [
+            "ts", "pid", "conn", "act", "name", "value", "outcome", "cause", "reason", "ms"
+        ]
+    );
+    assert_eq!(lines[0]["pid"], std::process::id());
+    assert_eq!(lines[0]["conn"], "direct");
     assert_eq!(lines[1]["act"], "turn");
+    assert_eq!(
+        keys(&lines[1]),
+        ["ts", "pid", "conn", "act", "name", "outcome", "ms"]
+    );
     assert_eq!(lines[1]["outcome"], "ok");
     assert_eq!(lines[2]["act"], "touchpoint");
     assert_eq!(lines[2]["name"], "install");
@@ -268,14 +283,15 @@ fn the_exercise_writes_every_knob_and_calls_every_example() {
         shown,
         [
             "knob step ok consent=auto",
-            "call ping ok consent=-",
-            "knob title ok consent=-",
-            "call double ok consent=auto",
-            "call refuse failed consent=-",
+            "capability ping ok consent=auto",
+            "knob title ok consent=auto",
+            "capability double ok consent=auto",
+            "capability refuse error consent=auto",
         ]
     );
     assert_eq!(lines[3]["params"], json!({"n": 4}));
     assert_eq!(lines[0]["value"], 3);
+    assert_eq!(lines[4]["cause"], "error");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -416,9 +432,10 @@ fn a_decision_reached_inside_an_exercised_handler_counts_as_reached() {
     assert!(unexercised(&report).is_empty(), "{report}");
     let lines = audit_lines(&audit);
     assert!(
-        lines.iter().any(|line| line["act"] == "counter"
-            && line["name"] == "which_way"
-            && line["of"] == "decision"
+        lines.iter().any(|line| line["act"] == "counters"
+            && line["name"] == "decision:which_way"
+            && line["cause"] == "no_harness"
+            && line.get("conn").is_none()
             && line["count"] == 1),
         "{lines:?}"
     );

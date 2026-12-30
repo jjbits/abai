@@ -283,6 +283,7 @@ pub(crate) fn run(shared: &Shared, mut core: Core, mut front: Box<dyn Front>) ->
     let mut session: Option<OpenSession> = None;
     let mut reasons: Vec<String> = Vec::new();
     let mut holding = false;
+    let mut was_attached = core.is_attached();
     core.set_cancel(shared.cancel.clone());
     loop {
         let stop = shared.inbox().stop.take();
@@ -302,9 +303,15 @@ pub(crate) fn run(shared: &Shared, mut core: Core, mut front: Box<dyn Front>) ->
         if core.is_attached() && !core.program_alive() {
             core.detach("the program has gone");
         }
+        // the front hears once of each detach the loop goes on after
+        let gone = was_attached && !core.is_attached();
+        was_attached = core.is_attached();
         if !core.is_attached() {
             if !core.launched() && !core.stays() {
                 break;
+            }
+            if gone && !core.agent_lost() {
+                front.detached(&mut core);
             }
             // nothing a program thread asked of the program that has gone
             // can be served: those threads have their answer already
@@ -379,7 +386,7 @@ pub(crate) fn run(shared: &Shared, mut core: Core, mut front: Box<dyn Front>) ->
             };
             match refusal {
                 Some(why) => {
-                    core.record_touch("touchpoint", "session", "failed", Some(&why));
+                    core.record_touch("session", "failed", Some(&why));
                     (job.reply)(Outcome::Refused(why));
                 }
                 None => {
@@ -499,7 +506,7 @@ pub(crate) fn run(shared: &Shared, mut core: Core, mut front: Box<dyn Front>) ->
 
     if let Some(open) = session.take() {
         // the session ends with the harness, and the record says so
-        core.record_touch("touchpoint", "session", "default", Some("detached"));
+        core.record_touch("session", "default", Some("detached"));
         (open.reply)(Outcome::Detached);
     }
     core.end_launch();

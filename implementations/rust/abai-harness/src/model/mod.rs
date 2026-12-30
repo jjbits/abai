@@ -41,10 +41,48 @@ pub struct ToolResult {
     pub is_error: bool,
 }
 
+/// A picture the program gave the agent (contract section 5): a file
+/// read whole, as the provider takes it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Picture {
+    /// The file it was read from.
+    pub path: String,
+    /// `image/png`, `image/jpeg`, `image/gif` or `image/webp`.
+    pub media_type: &'static str,
+    /// The file's bytes in base64, with no line breaks.
+    pub data: Arc<str>,
+    /// Where the path came from, for the model: `capability capture,
+    /// field shot`.
+    pub label: String,
+}
+
+impl Picture {
+    /// The line that goes before the picture, so the model can tell
+    /// several apart and name one again.
+    pub fn caption(&self) -> String {
+        format!("Picture from {}: {}", self.label, self.path)
+    }
+}
+
+impl fmt::Debug for Picture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Picture")
+            .field("path", &self.path)
+            .field("media_type", &self.media_type)
+            .field("base64_bytes", &self.data.len())
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
 /// One entry of a conversation.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Message {
     User(String),
+    /// Pictures the harness shows the model, in the user's place: they
+    /// follow the entry they came with, the results of a round of tool
+    /// calls or the text of a wake.
+    Pictures(Vec<Picture>),
     Assistant {
         text: String,
         calls: Vec<ToolCall>,
@@ -180,6 +218,9 @@ pub enum ModelError {
     Rejected { status: u16, message: String },
     /// The provider was busy or failing, and still was after the retries.
     Busy { status: u16, message: String },
+    /// The provider answered, and the answer says the provider behind it
+    /// failed. The model was reached; nothing is tried again.
+    Failed(String),
     /// The provider's answer was not in the shape its API gives.
     Protocol(String),
     /// The request's own time limit passed before a reply came.
@@ -201,6 +242,7 @@ impl fmt::Display for ModelError {
             Self::Busy { status, message } => {
                 write!(f, "the model's provider is busy ({status}): {message}")
             }
+            Self::Failed(why) => write!(f, "the model's provider failed while answering: {why}"),
             Self::Protocol(why) => write!(f, "the model's answer could not be read: {why}"),
             Self::TimedOut => write!(f, "the model did not answer in the time there was"),
             Self::Cancelled => write!(f, "the request was cut off: the harness is ending"),

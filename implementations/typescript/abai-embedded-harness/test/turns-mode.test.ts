@@ -4,7 +4,7 @@
 // crosses the real channels and lands in the audit log.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { type AbaigramOptions, createAbaigram } from "@abaigram/abai-stub";
 import type { JsonObject, TranscriptContext } from "@arx-06/ai";
 import { createModels, type FauxResponseStep, fauxAssistantMessage, fauxProvider, fauxToolCall } from "@arx-06/ai";
@@ -78,6 +78,7 @@ async function world(
 	consent = true,
 	connectTimeoutMs?: number,
 	ownChannel?: UserChannel,
+	extra: { files?: Record<string, string>; declare?: Partial<AbaigramOptions>; confirmTimeoutMs?: number } = {},
 ): Promise<World> {
 	const root = mkdtempSync(`${tmpdir()}/abai-turns-`);
 	dirs.push(root);
@@ -87,6 +88,10 @@ async function world(
 		"You are the agent fused into turnsy, a job queue. Keep the backlog low.\n",
 	);
 	writeFileSync(join(root, "abai/install.md"), "Check the worker count once.\n");
+	for (const [path, text] of Object.entries(extra.files ?? {})) {
+		mkdirSync(dirname(join(root, path)), { recursive: true });
+		writeFileSync(join(root, path), text);
+	}
 	const auditPath = join(root, "audit.jsonl");
 	const faux = fauxProvider();
 	const models = createModels();
@@ -95,21 +100,25 @@ async function world(
 	const channel = ownChannel ?? scripted;
 	let harness: Harness | undefined;
 	let form: SessionForm | undefined;
-	const app = createAbaigram(declarations(), {
-		env: {},
-		root,
-		auditPath,
-		harness: async (binding) => {
-			harness = new Harness(defaultOptions("session", { auto: true, ...options }));
-			await harness.attach(new DirectTransport(binding));
-			form = new SessionForm({
-				harness,
-				model: { model: faux.getModel(), streamFn: (m, c, o) => models.streamSimple(m, c, o) },
-				channel,
-				connectTimeoutMs,
-			});
+	const app = createAbaigram(
+		{ ...declarations(), ...extra.declare },
+		{
+			env: {},
+			root,
+			auditPath,
+			harness: async (binding) => {
+				harness = new Harness(defaultOptions("session", { auto: true, ...options }));
+				await harness.attach(new DirectTransport(binding));
+				form = new SessionForm({
+					harness,
+					model: { model: faux.getModel(), streamFn: (m, c, o) => models.streamSimple(m, c, o) },
+					channel,
+					connectTimeoutMs,
+					...(extra.confirmTimeoutMs === undefined ? {} : { confirmTimeoutMs: extra.confirmTimeoutMs }),
+				});
+			},
 		},
-	});
+	);
 	expect(await app.attach()).toBe(true);
 	if (!harness || !form) throw new Error("the factory did not run");
 	return {
@@ -367,6 +376,132 @@ describe("turns mode with a faux model", () => {
 		expect(app.attached).toBe(false);
 		expect(app.attachError).toMatch(/could not be reached: connect ECONNREFUSED/);
 		expect(records().find((r) => r.act === "decision")).toMatchObject({ outcome: "default", cause: "detached" });
+		form.shutdown("test over");
+	});
+});
+
+describe("content, the confirm timeout and the token budget in turns mode", () => {
+	/** A channel with no person's lines that records every confirm it is asked, timeout included. */
+	const recordingChannel = () => {
+		const confirms: Array<[string, string, number]> = [];
+		const channel: UserChannel = {
+			say: () => {},
+			ask: async () => undefined,
+			confirm: async (title, message, timeoutMs) => {
+				confirms.push([title, message, timeoutMs]);
+				return true;
+			},
+			close: () => {},
+		};
+		return { channel, confirms };
+	};
+
+	test("a decision's content file follows its line in the wake", async () => {
+		const { app, form, setResponses } = await world({}, undefined, true, undefined, undefined, {
+			files: { "abai/turns/on_backlog.md": "Scale up only when the batch is large.\n" },
+		});
+		let wake = "";
+		setResponses([
+			(context) => {
+				wake = lastUserText(context);
+				const id = /decision (d\d+) on_backlog/.exec(wake)?.[1];
+				if (!id) throw new Error(`no decision in the wake: ${wake}`);
+				return toolUse("abai_decide", { id, answer: "scale_up", reason: "large batch" });
+			},
+			fauxAssistantMessage("scaled up"),
+		]);
+		await expect(app.decide<string>("on_backlog", { depth: 20, workers: 4 })).resolves.toBe("scale_up");
+		expect(wake).toMatch(
+			/decision d\d+ on_backlog due in \d+s: on_backlog depth=20 workers=4 options: scale_up, shed_oldest, wait\nScale up only when the batch is large\.\n/,
+		);
+		form.shutdown("test over");
+	});
+
+	test("a decision with no content file has nothing appended to its line", async () => {
+		const { app, form, setResponses } = await world();
+		let wake = "";
+		setResponses([
+			(context) => {
+				wake = lastUserText(context);
+				const id = /decision (d\d+) on_backlog/.exec(wake)?.[1];
+				if (!id) throw new Error(`no decision in the wake: ${wake}`);
+				return toolUse("abai_decide", { id, answer: "wait", reason: "fine" });
+			},
+			fauxAssistantMessage("waited"),
+		]);
+		await expect(app.decide<string>("on_backlog", { depth: 20, workers: 4 })).resolves.toBe("wait");
+		const lines = wake.split("\n");
+		const at = lines.findIndex((line) => line.startsWith("- decision "));
+		expect(lines[at]).toMatch(/options: scale_up, shed_oldest, wait$/);
+		// what follows is the next wake line, the transcript header, or the end
+		expect(lines[at + 1] ?? "").toMatch(/^(- |Transcript since|$)/);
+		form.shutdown("test over");
+	});
+
+	test("the use content is in the harness's prompt after attach, and absent without the file", async () => {
+		const withUse = await world({}, undefined, true, undefined, undefined, {
+			files: { "abai/use.md": "Keep the queue under ten.\n" },
+		});
+		const prompt = withUse.harness.systemPrompt();
+		expect(prompt).toContain("\n# Use\n\nKeep the queue under ten.\n\n# Rules\n");
+		expect(withUse.form.agent.state.systemPrompt).toBe(prompt);
+		withUse.form.shutdown("test over");
+		const without = await world();
+		expect(without.harness.systemPrompt()).not.toContain("# Use");
+		without.form.shutdown("test over");
+	});
+
+	test("confirm waits the manifest's confirm_timeout, 60 s without one, and the form's option wins", async () => {
+		const declared = recordingChannel();
+		const two = await world({ auto: false }, undefined, true, undefined, declared.channel, {
+			declare: { policy: { confirm_timeout: "2s" } },
+		});
+		expect(two.harness.confirmTimeoutMs()).toBe(2000);
+		two.setResponses([
+			toolUse("abai_call", { capability: "job.retry", params: { job_id: "j1" }, reason: "retry" }),
+			fauxAssistantMessage("retried"),
+		]);
+		await two.app.turn("end_of_batch");
+		expect(declared.confirms).toEqual([["abai: job.retry", expect.stringContaining("Reason: retry"), 2000]]);
+		two.form.shutdown("test over");
+
+		const plain = await world();
+		expect(plain.harness.confirmTimeoutMs()).toBe(60_000);
+		plain.form.shutdown("test over");
+
+		const overridden = recordingChannel();
+		const five = await world({ auto: false }, undefined, true, undefined, overridden.channel, {
+			declare: { policy: { confirm_timeout: "2s" } },
+			confirmTimeoutMs: 500,
+		});
+		five.setResponses([
+			toolUse("abai_call", { capability: "job.retry", params: { job_id: "j1" }, reason: "retry" }),
+			fauxAssistantMessage("retried"),
+		]);
+		await five.app.turn("end_of_batch");
+		expect(overridden.confirms.map((c) => c[2])).toEqual([500]);
+		five.form.shutdown("test over");
+	});
+
+	test("the token budget is read from the manifest and noteTokens counts against it", async () => {
+		const { harness, form } = await world({}, undefined, true, undefined, undefined, {
+			declare: { attention: { budget: { tokens_per_hour: 100 } } },
+		});
+		expect(harness.status().budget).toMatchObject({ tokensPerHour: 100, tokensUsed: 0 });
+		harness.noteTokens(100);
+		expect(harness.status().budget).toMatchObject({ tokensPerHour: 100, tokensUsed: 100 });
+		form.shutdown("test over");
+	});
+
+	test("every assistant answer's input and output tokens are counted", async () => {
+		const { app, harness, form, setResponses } = await world();
+		setResponses([fauxAssistantMessage("nothing to do")]);
+		await app.turn("end_of_batch");
+		const expected = form.agent.state.messages
+			.filter((m) => m.role === "assistant")
+			.reduce((sum, m) => sum + (m.role === "assistant" ? m.usage.input + m.usage.output : 0), 0);
+		expect(expected).toBeGreaterThan(0);
+		expect(harness.status().budget.tokensUsed).toBe(expected);
 		form.shutdown("test over");
 	});
 });

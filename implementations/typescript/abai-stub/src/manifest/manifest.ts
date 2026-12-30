@@ -34,7 +34,9 @@ export const SCALAR_BYTES = 8;
 /**
  * A schema field: a bare type name when the defaults suffice, or an object
  * with `type` and `max` (and, beyond the grammar, `enum` values, an object's
- * `fields`, a list's `items`, `nullable` and a `doc`).
+ * `fields`, a list's `items`, `nullable` and a `doc`). `picture` marks a
+ * string as the absolute path of a picture file (section 5): this harness
+ * shows no picture and gives the agent the path.
  */
 export type FieldSchema =
 	| ValueType
@@ -46,6 +48,7 @@ export type FieldSchema =
 			items?: FieldSchema;
 			nullable?: boolean;
 			doc?: string;
+			picture?: boolean;
 	  };
 
 export type Schema = Record<string, FieldSchema>;
@@ -75,6 +78,8 @@ export interface CellDecl {
 	items?: FieldSchema;
 	/** Extension: the value may be null. */
 	nullable?: boolean;
+	/** A `read` `string` cell: the value is the absolute path of a picture file (section 5.2). */
+	picture?: boolean;
 }
 
 export interface EventDecl {
@@ -299,7 +304,15 @@ class Violations {
 	}
 }
 
-function validateSchema(v: Violations, where: string, schema: unknown): void {
+/**
+ * Whether a field of a schema may be marked `picture`: at the top level of
+ * a result, a payload or a context (`here`), not inside a field of one
+ * (`nested`), and in no other schema (`notHere`).
+ */
+type Pictures = "here" | "nested" | "notHere";
+
+function validateSchema(v: Violations, where: string, schema: unknown, pictures: Pictures): void {
+	const inside: Pictures = pictures === "notHere" ? "notHere" : "nested";
 	if (!isRecord(schema)) {
 		v.add(where, "must be an object of fields");
 		return;
@@ -327,13 +340,19 @@ function validateSchema(v: Violations, where: string, schema: unknown): void {
 		} else if (field.enum !== undefined) v.add(at, "enum values belong to enum fields only");
 		if (field.fields !== undefined) {
 			if (field.type !== "object") v.add(at, "fields belong to object fields only");
-			else validateSchema(v, at, field.fields);
+			else validateSchema(v, at, field.fields, inside);
 		}
 		if (field.items !== undefined) {
 			if (field.type !== "list") v.add(at, "items belong to list fields only");
-			else validateSchema(v, at, { item: field.items });
+			else validateSchema(v, at, { item: field.items }, inside);
 		}
 		if (field.nullable !== undefined && typeof field.nullable !== "boolean") v.add(at, "nullable must be a boolean");
+		if (field.picture !== undefined && typeof field.picture !== "boolean") v.add(at, "picture must be a boolean");
+		else if (field.picture === true) {
+			if (pictures === "notHere") v.add(at, "picture belongs to a result, a payload or a context only");
+			else if (pictures === "nested") v.add(at, "picture applies to top-level fields only");
+			else if (field.type !== "string") v.add(at, "picture applies to string fields only");
+		}
 		if (field.doc !== undefined && typeof field.doc !== "string") v.add(at, "doc must be a string");
 	}
 }
@@ -398,13 +417,18 @@ function validateCell(v: Violations, cell: Record<string, unknown>): void {
 	if (cell.cadence !== undefined && !isPositiveInt(cell.cadence)) v.add(at, "cadence must be a positive integer");
 	if (cell.fields !== undefined) {
 		if (type !== "object") v.add(at, "fields belong to object cells only");
-		else validateSchema(v, at, cell.fields);
+		else validateSchema(v, at, cell.fields, "notHere");
 	}
 	if (cell.items !== undefined) {
 		if (type !== "list") v.add(at, "items belong to list cells only");
-		else validateSchema(v, at, { item: cell.items });
+		else validateSchema(v, at, { item: cell.items }, "notHere");
 	}
 	if (cell.nullable !== undefined && typeof cell.nullable !== "boolean") v.add(at, "nullable must be a boolean");
+	if (cell.picture !== undefined && typeof cell.picture !== "boolean") v.add(at, "picture must be a boolean");
+	else if (cell.picture === true) {
+		if (type !== "string") v.add(at, "picture applies to string cells only");
+		if (cell.access === "readwrite") v.add(at, "picture applies to read cells only");
+	}
 	if (cell.access === "readwrite") {
 		if (cell.default === undefined) v.add(at, "a readwrite cell needs a default");
 		else if (!matchesType(cell.default, cell as unknown as FieldSchema))
@@ -425,7 +449,7 @@ function validateCell(v: Violations, cell: Record<string, unknown>): void {
 
 function validateEvent(v: Violations, event: Record<string, unknown>): void {
 	const at = `events.${event.name}`;
-	validateSchema(v, `${at}.payload`, event.payload);
+	validateSchema(v, `${at}.payload`, event.payload, "here");
 	if (event.wakes !== undefined && (typeof event.wakes !== "string" || event.wakes.trim() === "")) {
 		v.add(at, "wakes must be always, never or a condition");
 	}
@@ -440,8 +464,8 @@ function validateEvent(v: Violations, event: Record<string, unknown>): void {
 
 function validateCapability(v: Violations, cap: Record<string, unknown>, knobs: ReadonlySet<string>): void {
 	const at = `capabilities.${cap.name}`;
-	validateSchema(v, `${at}.params`, cap.params);
-	validateSchema(v, `${at}.result`, cap.result);
+	validateSchema(v, `${at}.params`, cap.params, "notHere");
+	validateSchema(v, `${at}.result`, cap.result, "here");
 	if (cap.effect !== "read" && cap.effect !== "mutate") v.add(at, "effect must be read or mutate");
 	if (cap.dispatch !== "immediate" && cap.dispatch !== "safepoint") v.add(at, "dispatch must be declared");
 	if (typeof cap.policy !== "string" || !POLICIES.includes(cap.policy)) v.add(at, "policy must be declared");
@@ -462,7 +486,7 @@ function validateCapability(v: Violations, cap: Record<string, unknown>, knobs: 
 
 function validateDecision(v: Violations, decision: Record<string, unknown>): void {
 	const at = `decisions.${decision.name}`;
-	validateSchema(v, `${at}.context`, decision.context);
+	validateSchema(v, `${at}.context`, decision.context, "here");
 	const hasOptions = decision.options !== undefined;
 	const hasAnswer = decision.answer !== undefined;
 	if (hasOptions === hasAnswer) v.add(at, "declare either options or answer");
@@ -474,7 +498,7 @@ function validateDecision(v: Violations, decision: Record<string, unknown>): voi
 			v.add(at, "default must be one of the options or abort");
 		}
 	}
-	if (hasAnswer) validateSchema(v, `${at}.answer`, decision.answer);
+	if (hasAnswer) validateSchema(v, `${at}.answer`, decision.answer, "notHere");
 	if (decision.default === undefined) v.add(at, "default is required");
 	if (!isDuration(decision.timeout)) v.add(at, "timeout is required (a duration such as 30s)");
 	if (typeof decision.policy !== "string" || !POLICIES.includes(decision.policy)) v.add(at, "policy must be declared");

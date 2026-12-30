@@ -83,11 +83,14 @@ export class SessionForm {
 		this.channel = options.channel;
 		this.mode = options.mode ?? (this.harness.mode === "turns" ? "turns" : "live");
 		this.connectTimeoutMs = options.connectTimeoutMs ?? 30_000;
-		const confirmTimeoutMs = options.confirmTimeoutMs ?? 60_000;
+		// the option, when given, wins; else the manifest's own confirm_timeout, read at each confirm
+		// since the program this harness is attached to can change
+		const confirmTimeoutMs = (): number => options.confirmTimeoutMs ?? this.harness.confirmTimeoutMs();
 		const front: ToolFront = {
 			form: "session",
 			hasUI: this.channel !== undefined,
-			confirm: (title, message) => this.channel?.confirm(title, message, confirmTimeoutMs) ?? Promise.resolve(false),
+			confirm: (title, message) =>
+				this.channel?.confirm(title, message, confirmTimeoutMs()) ?? Promise.resolve(false),
 		};
 		const tools = toolsFor("session").map((spec) => toAgentTool(spec, this.harness, front));
 		this.agent = new Agent({
@@ -96,6 +99,9 @@ export class SessionForm {
 		});
 		this.agent.subscribe((event) => {
 			if (event.type !== "message_end" || event.message.role !== "assistant") return;
+			// what the answer cost counts against the manifest's token budget (section 5.6)
+			const usage = event.message.usage;
+			if (usage !== undefined) this.harness.noteTokens(usage.input + usage.output);
 			// every answer reaches the person as it is produced, not at the end of a run the next wake may prolong
 			const text = event.message.content.map((c) => (c.type === "text" ? c.text : "")).join("");
 			if (text !== "") this.channel?.say(text);

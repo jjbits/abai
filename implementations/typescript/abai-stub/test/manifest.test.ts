@@ -96,6 +96,91 @@ describe("validateManifest", () => {
 		expect(violations(set("cells", "x"))).toEqual(["cells: must be a list"]);
 	});
 
+	test("a picture is a top-level string the program gives, or a read string cell", () => {
+		const shot = { shot: { type: "string", max: 512, picture: true } };
+		expect(
+			violations((m) => {
+				m.capabilities = [capability({ result: shot })];
+				m.events = [event({ payload: shot })];
+				m.decisions = [decision({ context: shot })];
+				m.cells = [cell({ type: "string", max: 512, nullable: true, picture: true })];
+			}),
+		).toEqual([]);
+		// `picture: false` marks nothing
+		expect(violations(set("capabilities", [capability({ params: { n: { type: "int", picture: false } } })]))).toEqual(
+			[],
+		);
+		expect(
+			violations(set("capabilities", [capability({ result: { n: { type: "string", picture: "yes" } } })])),
+		).toEqual(["capabilities.a_b.result.n: picture must be a boolean"]);
+		// what the agent gives is not a picture
+		expect(
+			violations((m) => {
+				m.capabilities = [capability({ params: shot })];
+				m.decisions = [decision({ answer: shot })];
+			}),
+		).toEqual([
+			"capabilities.a_b.params.shot: picture belongs to a result, a payload or a context only",
+			"decisions.a_b.answer.shot: picture belongs to a result, a payload or a context only",
+		]);
+		// a string, at the top level
+		expect(
+			violations(
+				set("capabilities", [
+					capability({
+						result: {
+							n: { type: "int", picture: true },
+							o: { type: "object", fields: { shot: { type: "string", picture: true } } },
+							l: { type: "list", items: { type: "string", picture: true } },
+						},
+					}),
+				]),
+			),
+		).toEqual([
+			"capabilities.a_b.result.n: picture applies to string fields only",
+			"capabilities.a_b.result.o.shot: picture applies to top-level fields only",
+			"capabilities.a_b.result.l.item: picture applies to top-level fields only",
+		]);
+		expect(violations(set("cells", [cell({ type: "string", picture: "yes" })]))).toEqual([
+			"cells.a.b: picture must be a boolean",
+		]);
+		expect(violations(set("cells", [cell({ type: "list", items: { type: "string", picture: true } })]))).toEqual([
+			"cells.a.b.item: picture belongs to a result, a payload or a context only",
+		]);
+		expect(violations(set("cells", [cell({ access: "readwrite", default: 1, picture: false })]))).toEqual([]);
+		// a field reports its picture last, as the Rust validator has it
+		expect(
+			violations(
+				set("capabilities", [
+					capability({
+						result: {
+							n: { type: "int", max: 8, picture: true },
+							o: { type: "object", picture: true, fields: { s: { type: "string", picture: true } } },
+						},
+					}),
+				]),
+			),
+		).toEqual([
+			"capabilities.a_b.result.n: max applies to sized types only",
+			"capabilities.a_b.result.n: picture applies to string fields only",
+			"capabilities.a_b.result.o.s: picture applies to top-level fields only",
+			"capabilities.a_b.result.o: picture applies to string fields only",
+		]);
+		expect(violations(set("cells", [cell({ type: "enum", picture: true })]))).toEqual([
+			"cells.a.b: enum cells need a non-empty list of string values",
+			"cells.a.b: picture applies to string cells only",
+		]);
+		expect(violations(set("cells", [cell({ picture: true })]))).toEqual([
+			"cells.a.b: picture applies to string cells only",
+		]);
+		expect(
+			violations(set("cells", [cell({ type: "string", access: "readwrite", default: "", picture: true })])),
+		).toEqual(["cells.a.b: picture applies to read cells only"]);
+		expect(
+			violations(set("cells", [cell({ type: "object", fields: { last: { type: "string", picture: true } } })])),
+		).toEqual(["cells.a.b.last: picture belongs to a result, a payload or a context only"]);
+	});
+
 	test("names", () => {
 		expect(isValidName("queue.depth")).toBe(true);
 		expect(isValidName("on_backlog")).toBe(true);

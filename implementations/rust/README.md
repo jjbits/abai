@@ -74,7 +74,7 @@ release (only when `abai-release.json` is beside `bin`), the manifest's
 ```
 <prog> abai                  open a session
 <prog> abai install          run the install touchpoint
-<prog> abai run -- ARGS      sidecar launch: the harness starts "<prog> ARGS" as its child
+<prog> abai run [OPTIONS] -- ARGS  sidecar launch: the harness starts "<prog> ARGS" as its child
 <prog> abai config ...       the machine's model and network settings
 <prog> abai doctor [--offline] [--json] [--root DIR]
 <prog> abai manifest [--json]
@@ -87,12 +87,20 @@ running in sidecar mode:
 
 ```
 abai-harness list [--json]
-abai-harness attach  (PID | NAME)     serve the program until it ends
-abai-harness session (PID | NAME)     talk to its agent; leave with /quit
-abai-harness mcp     (PID | NAME)     serve its agent's tools to an MCP client
-abai-harness run [--auto] -- PROGRAM ARGS
+abai-harness attach  (PID | NAME) [OPTIONS]   serve the program until it ends
+abai-harness session (PID | NAME) [OPTIONS]   talk to its agent; leave with /quit
+abai-harness mcp     (PID | NAME)             serve its agent's tools to an MCP client
+abai-harness run [OPTIONS] -- PROGRAM ARGS
 abai-harness update --mode M --exe PATH   a stub-only program's update, asked by its entry
+abai-harness help
 ```
+
+OPTIONS are `--auto` (no consent asked), `--deny-mutate` (refuse what
+changes the program), `--budget N` (wakes per minute, in place of the
+manifest's) and `--wake EVENT,...` (events that wake the agent beyond the
+manifest's wakes). `mcp` takes all but `--auto`. `<prog> abai run` passes
+them on to the binary. A `run` ended by a signal exits 128 plus its
+number.
 
 ## The model
 
@@ -175,6 +183,82 @@ abaikit-rs pack . --version 1.4.0    # on each target's machine
 abaikit-rs sign dist/*.tar.gz        # once, with every package in dist
 ```
 
+## Pictures
+
+The agent's model can be shown pictures the program makes: a frame it
+rendered, a chart, a capture of its window. A picture does not go
+through the region. The program writes a file and gives its absolute
+path in a string marked `picture` (contract section 5), and the harness
+reads the file and sends it to the model with the value.
+
+There are four places to mark, one for each way the program gives the
+agent a value:
+
+| Marked | Declared with | The agent sees the picture |
+|---|---|---|
+| a field of a capability's result | `Field::string().max(512).picture()` | with the result of its `abai_call` |
+| a `read` string cell | `Cell::string(name, doc).max(512).picture()` | when it reads the cell by name with `abai_cells` |
+| a field of an event's payload | `Field::string().max(512).picture()` | when the event wakes it |
+| a field of a decision's context | `Field::string().max(512).picture()` | with the question |
+
+```rust
+Capability::new("capture", "Capture the window as it is now.")
+    .result(Schema::new().field("shot", Field::string().max(512).picture()))
+    .handler(move |_| {
+        let path = renderer.capture_to_file()?;   // an absolute path
+        Ok(json!({ "shot": path }))
+    })
+```
+
+What the harness does and does not do:
+
+- The file is PNG, JPEG, GIF or WebP, told by its bytes and not its
+  name; at most 3,750,000 bytes and 8000 pixels on a side. A string's
+  default `max` is 256 bytes, and a path cut short names no file: give
+  the field room.
+- An empty value means there is no picture, and nothing is said.
+- A picture that cannot be shown is not an error of the call. The agent
+  keeps the path and reads one line saying why: the path is not
+  absolute, the file cannot be read, it is too large, it is not a
+  picture, it has no end as its format has one (it may still be being
+  written).
+- At most four files are opened for one round of the agent's tool calls
+  or for one wake, and the agent's conversation keeps at most four
+  pictures. An older one is replaced by a line naming its file. It is
+  shown again only when the program gives its value again: the agent
+  calls the capability again, or reads the cell again.
+- A read of every cell (`abai_cells` with no names) shows no picture,
+  so a look at the program's state does not cost one each time. An
+  event that does not wake the agent shows none either; its path is in
+  the transcript.
+- A provider that refuses a request carrying pictures (status 400,
+  413, 415 or 422) is sent the request once more without them. If it
+  takes that, the pictures were why. After two such refusals with no
+  picture taken in between, no more pictures are read in the session,
+  and the agent is told so with each path. If the request without them
+  fails too, or the provider declines to answer it, nothing shows the
+  pictures were why: they are put back, and the step ends as it would
+  have. A known limit: a request refused for its length that fits
+  without its pictures is counted as a refusal of pictures.
+- A wake that follows several events shows the newest four of their
+  pictures and names the older ones by path. A file given again by a
+  later event is one picture.
+- An MCP client's agent is given the path and no picture.
+
+What the program does:
+
+- Writes the file whole before giving the path: under another name,
+  then renamed. The harness checks that the file has its format's end,
+  not what is in its middle.
+- Keeps the file while the agent may still read it.
+- Offers only files it means the model's provider to receive. The
+  harness reads whatever path a marked value holds, so a capability
+  that returns a path it was given lets the agent ask for any picture
+  file the program's user can read.
+
+A watch with `changed` fires on every write of the cell, also when the
+path written is the same as before.
+
 ## Where this differs
 
 From the contract, on purpose:
@@ -205,6 +289,29 @@ From the TypeScript harness:
 - The MCP server must be attached to a program when it starts.
 - Running programs are listed in `~/.abai/run-rust/`.
 - Sidecar mode needs a Unix system.
+- One harness attaches to a program at a time, so there are no claims
+  (`abai_claim`, `--claim`), and the socket connection is always `k1`.
+- The owner's addendum to the prompt (`Options.addendum`) is set by a
+  program that links the harness, so it works in turns and thread mode;
+  the separate binary of sidecar mode cannot be given one.
+- The agent works in steps. What it does in a step lands when the step
+  ends: an answer given with `abai_decide` applies then, and can be
+  changed until then. A step ends at its deadline.
+- A tool is offered only where it can work: no watches or timers in
+  turns mode, lifecycle only in sidecar mode, the network tools only
+  when a network is expected, `abai_attach` only under MCP.
+- A watch is known by its cell and comparison, not by an id; a timer
+  has no id. At most 32 of each.
+- A value or parameters that cannot be right are refused before the
+  person is asked, and every refusal is in the audit log.
+- The audit log has one more act, `touchpoint`, for install and session.
+- Tool results are compact JSON, and a refusal starts with its class
+  (`invalid:`, `denied:`, `forbidden:`, `timeout:`, `unknown:`).
+- `--all-events` does not exist: every event is read from the shared
+  ring.
+
+`.design/parity.md` has every behaviour of the two harnesses side by
+side, 452 rows, each with its end state.
 
 ## Checking an abaigram
 

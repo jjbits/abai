@@ -66,6 +66,8 @@ export interface TransportDecision {
 	context: Record<string, unknown>;
 	/** Epoch milliseconds by which an answer must arrive. */
 	deadline: number;
+	/** The decision's content slot (`turns/<name>`), when the program has one. */
+	content?: string | undefined;
 }
 
 export interface TransportTurn {

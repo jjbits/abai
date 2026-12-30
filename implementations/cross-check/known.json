@@ -1,0 +1,1403 @@
+[
+	{
+		"id": "entry.doctor.checks[abaigram.yaml].detail",
+		"reason": "cosmetic, left: TypeScript also validates the file; the words differ",
+		"row": "2.36",
+		"typescript": "<root>/abaigram.yaml validates and agrees with the code",
+		"rust": "<root>/abaigram.yaml agrees with the code"
+	},
+	{
+		"id": "entry.exit.no_verb.stderr.first",
+		"reason": "cosmetic, left: the same refusal in each side's wording",
+		"row": "2.13, 2.20",
+		"typescript": "<entry>: no harness attached (no model configured for the embedded harness (run: <prog> abai config))",
+		"rust": "<entry>: session: no model is configured: config set provider <id>, then config set model <id>"
+	},
+	{
+		"id": "entry.exit.doctor_json_value",
+		"reason": "cosmetic, left: Rust refuses `--json=1`, TypeScript ignores the value",
+		"row": "2.6",
+		"typescript": 0,
+		"rust": 2
+	},
+	{
+		"id": "entry.exit.doctor_json_value.stderr.first",
+		"reason": "cosmetic, left: Rust refuses `--json=1`, TypeScript ignores the value",
+		"row": "2.6",
+		"typescript": "(absent)",
+		"rust": "<entry>: --json takes no value"
+	},
+	{
+		"id": "entry.exit.doctor_json_value.stdout.first",
+		"reason": "cosmetic, left: Rust refuses `--json=1`, TypeScript ignores the value",
+		"row": "2.6",
+		"typescript": "{",
+		"rust": "(absent)"
+	},
+	{
+		"id": "entry.exit.session_off.stderr.first",
+		"reason": "cosmetic, left: the same refusal in each side's wording",
+		"row": "2.13, 2.20",
+		"typescript": "<entry>: no harness attached (ABAI_HARNESS=off)",
+		"rust": "<entry>: session: ABAI_HARNESS=off: nothing attaches"
+	},
+	{
+		"id": "entry.exit.mcp_null.stderr.first",
+		"reason": "cosmetic, left: the same refusal in each side's wording",
+		"row": "2.13, 2.20",
+		"typescript": "<entry>: twin already has a harness attached",
+		"rust": "<entry>: mcp needs the real harness, and ABAI_HARNESS selects the null harness"
+	},
+	{
+		"id": "entry.exit.run_no_args",
+		"reason": "on purpose: with no model TypeScript refuses to launch; Rust launches and the program runs without its agent",
+		"row": "3.48",
+		"typescript": 1,
+		"rust": 0
+	},
+	{
+		"id": "entry.exit.run_no_args.stderr.first",
+		"reason": "on purpose: with no model TypeScript refuses to launch; Rust launches and the program runs without its agent",
+		"row": "3.48",
+		"typescript": "abai-embedded-harness run: no model configured for the embedded harness (run: <prog> abai config)",
+		"rust": "abai-harness: the program runs without its agent: the program did not take up the launch connection: the program did not answer: it is no abaigram in sidecar mode, or another harness is attaching to it"
+	},
+	{
+		"id": "entry.exit.run_no_args.stdout.first",
+		"reason": "on purpose: with no model TypeScript refuses to launch; Rust launches and the program runs without its agent",
+		"row": "3.48",
+		"typescript": "(absent)",
+		"rust": "twin: count 30"
+	},
+	{
+		"id": "exercise.stdout",
+		"reason": "on purpose: the null harness is each side's own design; the exercise calls the capabilities at a different tick, so the count ends elsewhere",
+		"row": "3.82",
+		"typescript": [
+			"twin: count 30"
+		],
+		"rust": [
+			"twin: count 21"
+		]
+	},
+	{
+		"id": "exercise.stderr",
+		"reason": "cosmetic, left: one empty line on standard error in Rust",
+		"row": "3.81",
+		"typescript": [],
+		"rust": [
+			""
+		]
+	},
+	{
+		"id": "exercise.audit.order",
+		"reason": "on purpose: the same lines in each null harness's own order (`exercise.audit.set` is compared and is the same); a turn line has an `id` only in TypeScript",
+		"row": "3.82, 1.125",
+		"typescript": [
+			"decision:never:default:forbidden",
+			"knob:step:ok:",
+			"knob:limit:ok:",
+			"knob:label:ok:",
+			"turn:every_ten:ok:",
+			"turn:every_ten:ok:",
+			"capability:reset:ok:",
+			"capability:peek:ok:",
+			"capability:careful:ok:",
+			"turn:every_ten:ok:"
+		],
+		"rust": [
+			"knob:step:ok:",
+			"knob:limit:ok:",
+			"decision:never:default:forbidden",
+			"turn:every_ten:ok:",
+			"knob:label:ok:",
+			"capability:reset:ok:",
+			"capability:peek:ok:",
+			"capability:careful:ok:",
+			"turn:every_ten:ok:",
+			"turn:every_ten:ok:"
+		]
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#1].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#1].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t1",
+		"rust": "(absent)"
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#2].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#2].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t2",
+		"rust": "(absent)"
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#3].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "exercise.audit[turn:every_ten:ok:#3].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t3",
+		"rust": "(absent)"
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#1].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#1].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t1",
+		"rust": "(absent)"
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#2].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#2].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t2",
+		"rust": "(absent)"
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#3].keys",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"id",
+			"outcome",
+			"ms"
+		],
+		"rust": [
+			"ts",
+			"pid",
+			"conn",
+			"act",
+			"name",
+			"outcome",
+			"ms"
+		]
+	},
+	{
+		"id": "null.audit[turn:every_ten:ok:#3].value.id",
+		"reason": "on purpose: a turn line has an `id` only in TypeScript; Rust has no turn id",
+		"row": "1.125",
+		"typescript": "t3",
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.initialize.result.serverInfo.name",
+		"reason": "cosmetic, left: two binaries, two names",
+		"row": "2.147",
+		"typescript": "abai-embedded-harness",
+		"rust": "abai-harness"
+	},
+	{
+		"id": "mcp.initialize.instructions",
+		"reason": "cosmetic, left: each side's own instructions text",
+		"row": "2.131",
+		"typescript": "twin abai harness (abaigrammar 0.1, turns).\n\nCall abai_prompt once for the full instructions, abai_status for the program's state, and abai_wait to park until the next wake; act on wakes with the abai_* tools, stating a reason for every act of control.",
+		"rust": {
+			"sha256": "5a1994487c6416f8c5666c4f3d8b2ea4a4b264c54064b4e018d04f8f5215a7df",
+			"head": "\"twin abai harness (abaigrammar 0.1, turns).\\n\\nYou are the agent of twin, a small counter kept to compare two implement"
+		}
+	},
+	{
+		"id": "mcp.tools.order",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": [
+			"abai_status",
+			"abai_transcript",
+			"abai_cells",
+			"abai_set",
+			"abai_call",
+			"abai_claim",
+			"abai_decide",
+			"abai_watch",
+			"abai_timer",
+			"abai_audit",
+			"abai_lifecycle",
+			"abai_peers",
+			"abai_send",
+			"abai_messages",
+			"abai_attach",
+			"abai_wait",
+			"abai_prompt"
+		],
+		"rust": [
+			"abai_status",
+			"abai_transcript",
+			"abai_cells",
+			"abai_set",
+			"abai_call",
+			"abai_decide",
+			"abai_audit",
+			"abai_wait",
+			"abai_prompt"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_status].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "The harness's state: the program you are attached to, pending decisions with their deadlines, turns in progress, watches, timers and the wake budget. Works when detached.",
+		"rust": {
+			"sha256": "c7a54ea2e821c1acfb9e49cd4a8c3839affca14bdebe71146ce4459e9f355a88",
+			"head": "\"What the harness is attached to: the program, its mode, whether it is attached (and why not), the seconds left in the s"
+		}
+	},
+	{
+		"id": "mcp.tools[abai_status].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_status].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_status].inputSchema.required",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": []
+	},
+	{
+		"id": "mcp.tools[abai_transcript].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "The program's transcript as rendered lines (one per event), newest last: the last `lines` lines, or only those after sequence `since`. Each line is `<seq>\t<text>`; a line of the harness's own (a note, a launched program's output) carries the sequence of the last event before it.",
+		"rust": "The transcript: the program's events and the harness's notes, as numbered lines, oldest first. Each line is `<number>\\t<text>`. Gives the last `lines` lines numbered `since` or higher. When they are too long for one result, the oldest are left out and the first line says how many."
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.properties.lines.description",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "How many lines, newest last (default 60)",
+		"rust": "How many lines, the newest kept (default 60)"
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.properties.since.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"description",
+			"minimum",
+			"type"
+		],
+		"rust": [
+			"default",
+			"description",
+			"minimum",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.properties.since.default",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": 0
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.properties.since.description",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "Only lines after this sequence number",
+		"rust": "Only lines numbered this or higher (default 0)"
+	},
+	{
+		"id": "mcp.tools[abai_transcript].inputSchema.required",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": []
+	},
+	{
+		"id": "mcp.tools[abai_cells].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Read the program's cells (its declared state), all of them or the named ones. Knobs are the readwrite cells; write them with abai_set.",
+		"rust": "Read the program's cells (its declared state), all of them or the named ones. Knobs are the cells you may write; write them with abai_set."
+	},
+	{
+		"id": "mcp.tools[abai_cells].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_cells].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_cells].inputSchema.required",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": []
+	},
+	{
+		"id": "mcp.tools[abai_set].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Write a knob (a readwrite cell) with your reason; the reason is audited. Answers the value that landed, which the program may have clamped or cut.",
+		"rust": "Write a knob with your reason. The reason is required and audited. A knob whose policy is confirm is put to the user first, who can refuse it. Answers the knob's name and the value written."
+	},
+	{
+		"id": "mcp.tools[abai_set].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"required",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_set].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_set].inputSchema.properties.cell.description",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "The readwrite cell to write",
+		"rust": "The knob to write"
+	},
+	{
+		"id": "mcp.tools[abai_set].inputSchema.properties.reason.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"description",
+			"minLength",
+			"type"
+		],
+		"rust": [
+			"description",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_set].inputSchema.properties.reason.minLength",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": 1,
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_call].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Call one of the program's capabilities with parameters and your reason; the reason is audited. Mutate capabilities need the person's consent where a user channel exists. The result is the capability's result.",
+		"rust": "Call one of the program's capabilities with its parameters and your reason. The reason is required and audited. A capability whose policy is confirm is put to the user first, who can refuse it. Answers the capability's result."
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"required",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.params.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"additionalProperties",
+			"description",
+			"properties",
+			"type"
+		],
+		"rust": [
+			"description",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.params.additionalProperties",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": true,
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.params.description",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "The capability's parameters",
+		"rust": "The capability's parameters (none when omitted)"
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.params.properties",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": {},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.reason.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"description",
+			"minLength",
+			"type"
+		],
+		"rust": [
+			"description",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_call].inputSchema.properties.reason.minLength",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": 1,
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_claim]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "cd16741c1ae983582b68a287ffeb5117f2bcd97f521bbcc24b5992b09961c88e",
+			"head": "{\"description\":\"Claim decisions so they are asked of you, or release them with release: true. By default every declared "
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_decide].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Answer a pending decision by its id, with one of its options (as a string) or the answer object its schema allows, and your reason; the reason is audited. An expired decision cannot be answered.",
+		"rust": {
+			"sha256": "06ad9408ea92370fa9791a01e350e71d6bfc98f495ebbedaa93444d7c40613cf",
+			"head": "\"Answer a pending decision by its id, with one of its options (as a string) or the answer object its fields declare, and"
+		}
+	},
+	{
+		"id": "mcp.tools[abai_decide].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"required",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_decide].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_decide].inputSchema.properties.reason.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"description",
+			"minLength",
+			"type"
+		],
+		"rust": [
+			"description",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_decide].inputSchema.properties.reason.minLength",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": 1,
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_watch]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "6292c6be511ed6a075b5c58aa1fb8ffa8d167db9860490172a5af7a90c9fb046",
+			"head": "{\"description\":\"Watch a cell and be woken when its condition holds: changed, eq, ne, gt, lt or crossed (against value), "
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_timer]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "b7c2115b17d3882e0f08822c0ed4296b566138334b7e44db2bd4e40cf8b95d06",
+			"head": "{\"description\":\"Wake yourself after a delay, with a note to remember why.\",\"inputSchema\":{\"properties\":{\"note\":{\"descrip"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_audit].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Read the program's audit log back: the last records of every act of control, yours included, with their reasons.",
+		"rust": "Read the audit log back: its path, whether writing it has failed, and its last records, oldest first. When they are too long for one result, the oldest are left out and the field left_out says how many. Every act of control is there, yours included, with its reason."
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.keys",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": [
+			"properties",
+			"type"
+		],
+		"rust": [
+			"additionalProperties",
+			"properties",
+			"required",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.additionalProperties",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": false
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.properties.limit.keys",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": [
+			"description",
+			"maximum",
+			"minimum",
+			"type"
+		],
+		"rust": [
+			"default",
+			"description",
+			"maximum",
+			"minimum",
+			"type"
+		]
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.properties.limit.default",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": 100
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.properties.limit.description",
+		"reason": "cosmetic, left: the same parameters, described and bounded in each side's own way (TypeScript: `minLength` on a reason; Rust: defaults stated)",
+		"row": "1.6",
+		"typescript": "How many records, newest last",
+		"rust": "How many records, the newest kept (default 100)"
+	},
+	{
+		"id": "mcp.tools[abai_audit].inputSchema.required",
+		"reason": "on purpose: Rust refuses a key it does not know and always lists `required`",
+		"row": "1.6",
+		"typescript": "(absent)",
+		"rust": []
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_lifecycle]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "f397b331ed46e2ae2fce307a30da52ec8b9a880c63c44e241ebf6f2f87767552",
+			"head": "{\"description\":\"The program's lifecycle (status, pause, resume, stop, restart) with your reason; the reason is audited. "
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_peers]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "102f0bb1d786c098de06db208979d95974660ca4a8d4ab67def7866a917866bc",
+			"head": "{\"description\":\"Who is on this run's agent network (abaigrammar section 7, network): for each membership, this run's mem"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_send]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "810c61bff26ed4ab18ff82534a5b26d693ed4ae11daa8559da5803f3f5101135",
+			"head": "{\"description\":\"Send a message to a member of this run's agent network, by the name the network's authority issued (abai"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_messages]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "30010ebfb188d4bd1c975d4729c72c33482a76b3ad8555520e58bbe29398f55a",
+			"head": "{\"description\":\"The messages this run sent and received over its network since attach, oldest first (the last 200 are ke"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools.only.typescript[abai_attach]",
+		"reason": "on purpose: no claims with one harness; Rust offers a tool only where it can work (no watches, timers or lifecycle in turns mode, no network tools without a network, attach only where it can attach)",
+		"row": "1.1, 1.2",
+		"typescript": {
+			"sha256": "e36abb8a9c539569a21595280bcd27e352d08e0523f61779c88b96939b1039f6",
+			"head": "{\"description\":\"Attach to a running program by socket path or pid, or to the one running program when no target is given"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.tools[abai_wait].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Park until the next wake (program events that wake you, watches, timers, pending decisions, turns) and return it, or 'no wake' after wait_s seconds (default 25). Call it again after acting.",
+		"rust": "Park until the next wake (an event declared to wake you, a watch, a timer, a decision or a turn from the program) and return it, or say that none came after wait_s seconds (default 25). A decision or a turn you were handed is settled when you call this. Call it again after acting."
+	},
+	{
+		"id": "mcp.tools[abai_prompt].description",
+		"reason": "cosmetic, left: each side describes the tool in its own words; pinned, so a change on either side shows",
+		"row": "1.8",
+		"typescript": "Your full instructions: the program's identity content and its manifest (cells, capabilities, decisions, waking events) with the rules. Read it once at the start.",
+		"rust": "Your full instructions: the program's identity and its manifest (cells, capabilities, decisions, the events that wake you) with the rules. Read it once at the start."
+	},
+	{
+		"id": "mcp.call.abai_status.all.keys",
+		"reason": "cosmetic, left: the same things under each side's own names",
+		"row": "1.9",
+		"typescript": [
+			"attached",
+			"program",
+			"claims",
+			"pending",
+			"turns",
+			"touchpoints",
+			"watches",
+			"timers",
+			"budget",
+			"wakesPending",
+			"transcriptLines",
+			"lastError"
+		],
+		"rust": [
+			"program",
+			"pid",
+			"connection",
+			"mode",
+			"attached",
+			"detached",
+			"step_left_s",
+			"audit",
+			"decisions",
+			"transcript",
+			"watches",
+			"timers",
+			"budget"
+		]
+	},
+	{
+		"id": "mcp.call.abai_status.all.budget.keys",
+		"reason": "cosmetic, left: the same things under each side's own names",
+		"row": "1.9",
+		"typescript": [
+			"used",
+			"tokensUsed"
+		],
+		"rust": [
+			"wakes_per_minute",
+			"wakes_used",
+			"tokens_per_hour",
+			"tokens_used"
+		]
+	},
+	{
+		"id": "mcp.call.abai_set.step_5.result.text",
+		"reason": "cosmetic, left: `cell = value` against JSON",
+		"row": "1.19",
+		"typescript": "step = 5",
+		"rust": "{\"name\":\"step\",\"value\":5}"
+	},
+	{
+		"id": "mcp.call.abai_set.step_500.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.24",
+		"typescript": "value must be within 1 and 100",
+		"rust": "invalid: 500 is outside the range 1 to 100"
+	},
+	{
+		"id": "mcp.call.abai_set.count_1.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.22",
+		"typescript": "count is read-only",
+		"rust": "invalid: count is not a knob: only the program writes it"
+	},
+	{
+		"id": "mcp.call.abai_set.nosuch_1.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.23",
+		"typescript": "unknown cell: nosuch",
+		"rust": "unknown: nosuch is not a cell"
+	},
+	{
+		"id": "mcp.call.abai_set.label_empty.result.text",
+		"reason": "cosmetic, left: Rust prefixes the refusal's class",
+		"row": "1.5",
+		"typescript": "the label cannot be empty",
+		"rust": "error: the label cannot be empty"
+	},
+	{
+		"id": "mcp.call.abai_set.limit_20.result.text",
+		"reason": "cosmetic, left: `cell = value` against JSON",
+		"row": "1.19",
+		"typescript": "limit = 20",
+		"rust": "{\"name\":\"limit\",\"value\":20}"
+	},
+	{
+		"id": "mcp.call.abai_set.step_2_no_reason.result.text",
+		"reason": "cosmetic, left: each side's own argument check words",
+		"row": "1.6",
+		"typescript": "invalid arguments: Validation failed for tool \"abai_set\":\n  - reason: missing\n\nReceived arguments:\n{\n  \"cell\": \"step\",\n  \"value\": 2\n}",
+		"rust": "reason is required"
+	},
+	{
+		"id": "mcp.call.abai_call.reset_x.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.31",
+		"typescript": "params.to must be a int",
+		"rust": "invalid: params: to is not of type int"
+	},
+	{
+		"id": "mcp.call.abai_call.nosuch.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.28",
+		"typescript": "nosuch is not a capability of the program (see abai_prompt or the manifest)",
+		"rust": "unknown: nosuch is not a capability"
+	},
+	{
+		"id": "mcp.call.abai_call.wipe.result.text",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.29",
+		"typescript": "the program's policy forbids wipe",
+		"rust": "forbidden: policy forbids this capability"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.keys",
+		"reason": "cosmetic, left: `{records, truncated}` against `{path, failed, records}`",
+		"row": "1.70",
+		"typescript": [
+			"truncated"
+		],
+		"rust": [
+			"failed",
+			"path"
+		]
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.failed",
+		"reason": "cosmetic, left: `{records, truncated}` against `{path, failed, records}`",
+		"row": "1.70",
+		"typescript": "(absent)",
+		"rust": null
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.path",
+		"reason": "cosmetic, left: `{records, truncated}` against `{path, failed, records}`",
+		"row": "1.70",
+		"typescript": "<absent>",
+		"rust": "<string>"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.truncated",
+		"reason": "cosmetic, left: `{records, truncated}` against `{path, failed, records}`",
+		"row": "1.70",
+		"typescript": false,
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records.order",
+		"reason": "on purpose: Rust writes the refusals TypeScript omits (the unknown and the forbidden call)",
+		"row": "1.29",
+		"typescript": [
+			"knob:step:ok:",
+			"knob:step:error:invalid",
+			"knob:count:error:invalid",
+			"knob:nosuch:error:unknown",
+			"knob:label:error:error",
+			"knob:limit:ok:",
+			"capability:reset:ok:",
+			"capability:peek:ok:",
+			"capability:reset:error:invalid",
+			"capability:careful:ok:"
+		],
+		"rust": {
+			"sha256": "f329bddfbe040b938a47c33707f3261322c2dd62c446138153949acab8f1c8c6",
+			"head": "[\"knob:step:ok:\",\"knob:step:error:invalid\",\"knob:count:error:invalid\",\"knob:nosuch:error:unknown\",\"knob:label:error:erro"
+		}
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records[knob:step:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.24",
+		"typescript": "value must be within 1 and 100",
+		"rust": "500 is outside the range 1 to 100"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records[knob:count:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.22",
+		"typescript": "count is read-only",
+		"rust": "count is not a knob: only the program writes it"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records[knob:nosuch:error:unknown#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.23",
+		"typescript": "unknown cell: nosuch",
+		"rust": "nosuch is not a cell"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records[capability:reset:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.31",
+		"typescript": "params.to must be a int",
+		"rust": "params: to is not of type int"
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records.only.rust[capability:nosuch:error:unknown#1]",
+		"reason": "on purpose: Rust writes the refusals TypeScript omits (the unknown and the forbidden call)",
+		"row": "1.29",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "capability",
+			"cause": "unknown",
+			"conn": "mcp",
+			"error": "nosuch is not a capability",
+			"name": "nosuch",
+			"outcome": "error",
+			"reason": "probe"
+		}
+	},
+	{
+		"id": "mcp.call.abai_audit.all.result.records.only.rust[capability:wipe:forbidden:forbidden#1]",
+		"reason": "on purpose: Rust writes the refusals TypeScript omits (the unknown and the forbidden call)",
+		"row": "1.29",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "capability",
+			"cause": "forbidden",
+			"conn": "mcp",
+			"error": "policy forbids this capability",
+			"name": "wipe",
+			"outcome": "forbidden",
+			"reason": "probe"
+		}
+	},
+	{
+		"id": "mcp.call.abai_transcript.all.result.text",
+		"reason": "cosmetic, left: TypeScript notes the attach on the transcript; Rust's is empty until something happens",
+		"row": "1.12",
+		"typescript": "0\t# attached to twin as mcp",
+		"rust": "(nothing yet)"
+	},
+	{
+		"id": "mcp.prompt.order",
+		"reason": "cosmetic, left: each prompt's own sections (Rust has Policy and Turns; no claims in Rust)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": {
+			"sha256": "c9d206a74f3109e2cd329eff5dc77b325765284a518a56fef02e118286ca597b",
+			"head": "[\"(before the first heading)\",\"How you are attached\",\"The program: twin (abaigrammar 0.1, mode turns)\",\"Cells (read with"
+		},
+		"rust": [
+			"(before the first heading)",
+			"How you are attached",
+			"Policy",
+			"The program: twin",
+			"Cells (read with abai_cells; knobs written with abai_set)",
+			"Capabilities (called with abai_call)",
+			"Decisions (answered with abai_decide)",
+			"Events that wake you",
+			"Turns",
+			"Use",
+			"Rules"
+		]
+	},
+	{
+		"id": "mcp.prompt[How you are attached]",
+		"reason": "cosmetic, left: each prompt's own wording of the section; pinned, so a change on either side shows",
+		"row": "2.115, 2.122, 2.125",
+		"typescript": {
+			"sha256": "40bfffb50c8f35e3318267af4743d921f645ce322b088464b1296413d82428ba",
+			"head": "\"\\nYou are attached to the running program twin, in turns mode, from an MCP client. Nothing can wake you: you park by ca"
+		},
+		"rust": {
+			"sha256": "04b556edcf2aace6920266857bae49f31741b80efac655c14f8901f169506fa3",
+			"head": "\"\\nYou are attached to the running program twin, in turns mode, from an MCP client. Nothing can wake you: you park by ca"
+		}
+	},
+	{
+		"id": "mcp.prompt.only.typescript[The program: twin (abaigrammar 0.1, mode turns)]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": {
+			"sha256": "30b7bfa446217e1bc797ccac221e90c3e9977f944d22d7f4489d8bf2beced113",
+			"head": "\"\\nWhere this program departs from the grammar:\\n- Touchpoints are awaited promises: Node cannot block its only thread w"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.prompt[Cells (read with abai_cells; knobs written with abai_set)]",
+		"reason": "cosmetic, left: each prompt's own wording of the section; pinned, so a change on either side shows",
+		"row": "2.115, 2.122, 2.125",
+		"typescript": {
+			"sha256": "fbd562a798aa920852251e385f557af06242f7edf1ff1a905779fe94dbd64a37",
+			"head": "\"\\n- count (read, int): How far the counter has got.\\n- step (knob, int, default 1): How much each tick adds.\\n- limit ("
+		},
+		"rust": "\n- count (int, read): How far the counter has got.\n- step (int, from 1 to 100, knob, default 1): How much each tick adds.\n- limit (int, knob, default 50, confirm): Where the count stops.\n- label (string, max 64 bytes, knob, default \"count\"): The word printed beside the count.\n"
+	},
+	{
+		"id": "mcp.prompt[Capabilities (called with abai_call)]",
+		"reason": "cosmetic, left: each prompt's own wording of the section; pinned, so a change on either side shows",
+		"row": "2.115, 2.122, 2.125",
+		"typescript": "\n- reset [mutate]: Set the count back to a value. Params: to: int.\n- peek: Read the count. Params: none.\n- careful [mutate]: Set the count, with the person's consent. Params: to: int.\n- wipe [mutate]: Forbidden to the agent. Params: none.\n",
+		"rust": "\n- reset (mutate; params: to: int): Set the count back to a value.\n- peek (params: none): Read the count.\n- careful (mutate, confirm; params: to: int): Set the count, with the person's consent.\n"
+	},
+	{
+		"id": "mcp.prompt.only.typescript[Decisions (claimed with abai_claim, answered with abai_decide)]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": {
+			"sha256": "4a0013578a758a359f01db4e9a05a573e0b95ea55683a1440f8f574cfb4954dd",
+			"head": "\"\\n- on_limit: Asked when the count reaches its limit. options: wrap, stop; default \\\"stop\\\".\\n- never: Never put to the"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.prompt[Events that wake you]",
+		"reason": "cosmetic, left: each prompt's own wording of the section; pinned, so a change on either side shows",
+		"row": "2.115, 2.122, 2.125",
+		"typescript": {
+			"sha256": "1f41468027f6a4ebeb5c800cf886a45766de8f44832c5bc946ff45f737a048c0",
+			"head": "\"\\n- milestone: The count passed a multiple of ten.\\n\\nOther events are in the transcript (abai_transcript). A watch (ab"
+		},
+		"rust": "\n- milestone (payload: count: int, label: string): The count passed a multiple of ten.\n\nEvery event, these and the rest, is in the transcript (abai_transcript).\n"
+	},
+	{
+		"id": "mcp.prompt[Rules]",
+		"reason": "cosmetic, left: the same rules in each side's words, plus Rust's own for its step model; pinned, so a new rule on either side shows",
+		"row": "2.127",
+		"typescript": {
+			"sha256": "35610f9a05bd72548fd07b37e90b9dc53be0d53de850a70c1442814edb67122d",
+			"head": "\"\\n- State a reason with every act of control: abai_set, abai_call and abai_decide require one. It goes to the program's"
+		},
+		"rust": {
+			"sha256": "0d4fd637fdadbed6d3a3abd315b11ce0fe310a4c7bb0fa8065a641459e407d39",
+			"head": "\"\\n- Read the cells and the transcript before you act; the cells are the truth about the program. Most wakes need nothin"
+		}
+	},
+	{
+		"id": "mcp.prompt.only.rust[Policy]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": "(absent)",
+		"rust": {
+			"sha256": "e3a5d5a677cd765f644335c622dee7048022e9d9dce2b72af86c6f4e10ef199e",
+			"head": "\"\\nEvery act of control has a policy. auto: the act runs when you ask for it. confirm: the act is put to the user first,"
+		}
+	},
+	{
+		"id": "mcp.prompt.only.rust[The program: twin]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": "(absent)",
+		"rust": {
+			"sha256": "d90533d42da2ec3b08f4a88c52ae1a06ddb6dde7fc2c2eaa782ccb38f7eae09f",
+			"head": "\"\\nabaigrammar 0.1. The modes it supports: turns, sidecar.\\n\\nWhere this program departs from the grammar:\\n- The null h"
+		}
+	},
+	{
+		"id": "mcp.prompt.only.rust[Decisions (answered with abai_decide)]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": "(absent)",
+		"rust": {
+			"sha256": "c24852f7ffd3d1bf577efd5c3d20c411efba561edc611bd320ae884767bfc90b",
+			"head": "\"\\n- on_limit (options: wrap, stop; default \\\"stop\\\"; timeout 5s): Asked when the count reaches its limit.\\n\\nAnswer a d"
+		}
+	},
+	{
+		"id": "mcp.prompt.only.rust[Turns]",
+		"reason": "cosmetic, left: each prompt's own sections and headings (no claims in Rust; Rust has Policy and Turns)",
+		"row": "2.114, 2.119, 2.123",
+		"typescript": "(absent)",
+		"rust": "\n- every_ten (timeout 30s): After each ten ticks.\n"
+	},
+	{
+		"id": "mcp.call.abai_set.step_fast.result.text",
+		"reason": "cosmetic, left: the same refusal in each side's wording",
+		"row": "1.24",
+		"typescript": "value must be a int",
+		"rust": "invalid: the value is not of type int"
+	},
+	{
+		"id": "mcp.call.abai_set.label_65.isError",
+		"reason": "on purpose: TypeScript cuts a string over the knob's max to fit and says so; Rust refuses a value that does not fit, so what lands is what was asked",
+		"row": "1.19",
+		"typescript": false,
+		"rust": true
+	},
+	{
+		"id": "mcp.call.abai_set.label_65.result.text",
+		"reason": "on purpose: TypeScript cuts a string over the knob's max to fit and says so; Rust refuses a value that does not fit, so what lands is what was asked",
+		"row": "1.19",
+		"typescript": "label = \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl\" (asked for \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklm\"; the program clamped it)",
+		"rust": "invalid: 65 bytes is over the knob's max of 64"
+	},
+	{
+		"id": "mcp.call.abai_call.reset_null.result.text",
+		"reason": "cosmetic, left: Rust prefixes the refusal's class",
+		"row": "1.5",
+		"typescript": "to is not a whole number",
+		"rust": "error: to is not a whole number"
+	},
+	{
+		"id": "mcp.call.abai_set.step_text_9.result.text",
+		"reason": "cosmetic, left: `cell = value` against JSON",
+		"row": "1.19",
+		"typescript": "step = 9",
+		"rust": "{\"name\":\"step\",\"value\":9}"
+	},
+	{
+		"id": "mcp.stderr",
+		"reason": "cosmetic, left: each server's own lines on standard error",
+		"row": "2.161",
+		"typescript": [
+			"abai mcp: input ended; the harness exited"
+		],
+		"rust": [
+			"abai mcp: serving twin to an MCP client"
+		]
+	},
+	{
+		"id": "mcp.audit.order",
+		"reason": "on purpose: Rust also writes the unknown call, the forbidden call and the session touchpoint, and refuses the over-long label",
+		"row": "1.29, 1.113, 1.19",
+		"typescript": {
+			"sha256": "528161b323e489af7ccc2c6bb17e97c098b9dc2087d2ca9a891fe87f39ab7d6e",
+			"head": "[\"knob:step:ok:\",\"knob:step:error:invalid\",\"knob:count:error:invalid\",\"knob:nosuch:error:unknown\",\"knob:label:error:erro"
+		},
+		"rust": {
+			"sha256": "d8a08dab980d2bedeb6c91342dbf79ac4f8dcd6d04ea32f92bd81f3c03b37f67",
+			"head": "[\"knob:step:ok:\",\"knob:step:error:invalid\",\"knob:count:error:invalid\",\"knob:nosuch:error:unknown\",\"knob:label:error:erro"
+		}
+	},
+	{
+		"id": "mcp.audit[knob:step:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.24",
+		"typescript": "value must be within 1 and 100",
+		"rust": "500 is outside the range 1 to 100"
+	},
+	{
+		"id": "mcp.audit[knob:count:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.22",
+		"typescript": "count is read-only",
+		"rust": "count is not a knob: only the program writes it"
+	},
+	{
+		"id": "mcp.audit[knob:nosuch:error:unknown#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.23",
+		"typescript": "unknown cell: nosuch",
+		"rust": "nosuch is not a cell"
+	},
+	{
+		"id": "mcp.audit[capability:reset:error:invalid#1].value.error",
+		"reason": "cosmetic, left: words: the same refusal in each side's wording",
+		"row": "1.31",
+		"typescript": "params.to must be a int",
+		"rust": "params: to is not of type int"
+	},
+	{
+		"id": "mcp.audit[knob:step:error:invalid#2].value.error",
+		"reason": "cosmetic, left: the same refusal in each side's wording",
+		"row": "1.24",
+		"typescript": "value must be a int",
+		"rust": "the value is not of type int"
+	},
+	{
+		"id": "mcp.audit.only.typescript[knob:label:ok:#1]",
+		"reason": "on purpose: the over-long label lands cut in TypeScript and is refused in Rust",
+		"row": "1.19",
+		"typescript": {
+			"act": "knob",
+			"conn": "mcp",
+			"name": "label",
+			"outcome": "ok",
+			"reason": "probe",
+			"value": "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijkl"
+		},
+		"rust": "(absent)"
+	},
+	{
+		"id": "mcp.audit.only.rust[capability:nosuch:error:unknown#1]",
+		"reason": "on purpose: Rust writes the refusals TypeScript omits (the unknown and the forbidden call)",
+		"row": "1.29",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "capability",
+			"cause": "unknown",
+			"conn": "mcp",
+			"error": "nosuch is not a capability",
+			"name": "nosuch",
+			"outcome": "error",
+			"reason": "probe"
+		}
+	},
+	{
+		"id": "mcp.audit.only.rust[capability:wipe:forbidden:forbidden#1]",
+		"reason": "on purpose: Rust writes the refusals TypeScript omits (the unknown and the forbidden call)",
+		"row": "1.29",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "capability",
+			"cause": "forbidden",
+			"conn": "mcp",
+			"error": "policy forbids this capability",
+			"name": "wipe",
+			"outcome": "forbidden",
+			"reason": "probe"
+		}
+	},
+	{
+		"id": "mcp.audit.only.rust[knob:label:error:invalid#1]",
+		"reason": "on purpose: the over-long label lands cut in TypeScript and is refused in Rust",
+		"row": "1.19",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "knob",
+			"cause": "invalid",
+			"conn": "mcp",
+			"error": "65 bytes is over the knob's max of 64",
+			"name": "label",
+			"outcome": "error",
+			"reason": "probe"
+		}
+	},
+	{
+		"id": "mcp.audit.only.rust[touchpoint:session:ok:#1]",
+		"reason": "on purpose: Rust's own `touchpoint` line for the session",
+		"row": "1.113",
+		"typescript": "(absent)",
+		"rust": {
+			"act": "touchpoint",
+			"conn": "mcp",
+			"name": "session",
+			"outcome": "ok"
+		}
+	}
+]

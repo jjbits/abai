@@ -7,6 +7,8 @@ use abai_stub::manifest::{
     Policy, Schema, TurnDecl, ValueType,
 };
 
+use crate::core::Options;
+
 /// Who drives the agent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
@@ -120,9 +122,11 @@ fn decision_line(decision: &DecisionDecl) -> String {
     )
 }
 
-fn event_line(event: &EventDecl) -> String {
+/// An event that wakes the agent; one named with --wake wakes always, so
+/// its condition is not shown.
+fn event_line(event: &EventDecl, named: bool) -> String {
     let mut parts = Vec::new();
-    if let Some(condition) = event.wakes.as_deref().filter(|w| *w != "always") {
+    if let Some(condition) = event.wakes.as_deref().filter(|w| *w != "always" && !named) {
         parts.push(format!("when {condition}"));
     }
     parts.push(format!("payload: {}", params_line(&event.payload)));
@@ -201,14 +205,22 @@ const LIFECYCLE: &str = "abai_lifecycle asks the program's status, and where thi
 
 const PARKED: &str = "Between wakes you are parked. You are woken by an event declared to wake you, a watch you set on a cell (abai_watch), a timer you set (abai_timer), a decision or a turn from the program, or the user.";
 
-/// The attention budget as a sentence, when the manifest declares one.
-fn budget_sentence(manifest: &Manifest) -> Option<String> {
-    let budget = manifest.attention.as_ref()?.budget.as_ref()?;
+/// The attention budget as a sentence, when there is one: --budget takes
+/// the place of the manifest's wakes per minute.
+fn budget_sentence(manifest: &Manifest, options: &Options) -> Option<String> {
+    let budget = manifest
+        .attention
+        .as_ref()
+        .and_then(|attention| attention.budget.as_ref());
     let mut limits = Vec::new();
-    if let Some(wakes) = budget.wakes_per_minute {
-        limits.push(format!("{wakes} wakes a minute"));
+    if let Some(wakes) = options
+        .budget
+        .or(budget.and_then(|budget| budget.wakes_per_minute))
+    {
+        let noun = if wakes == 1 { "wake" } else { "wakes" };
+        limits.push(format!("{wakes} {noun} a minute"));
     }
-    if let Some(tokens) = budget.tokens_per_hour {
+    if let Some(tokens) = budget.and_then(|budget| budget.tokens_per_hour) {
         limits.push(format!("{tokens} model tokens an hour"));
     }
     if limits.is_empty() {
@@ -229,12 +241,80 @@ const DECISIONS_NOTE: &str = "Answer a decision put to you with abai_decide, by 
 const RULES: &[&str] = &[
     "- Read the cells and the transcript before you act; the cells are the truth about the program. Most wakes need nothing.",
     "- State a reason with every act of control: abai_set, abai_call and abai_decide require one. It goes to the program's audit log, which the user reads.",
+    "- Prefer the narrowest act: a knob over a capability that mutates, a note to the user over a change they did not ask for.",
+    "- Never edit the program's project yourself; your own tools are for looking.",
     "- When a decision is put to you, answer it with abai_decide by its id before you end the step.",
     "- When you are done, say what you did in one or two sentences, and stop.",
 ];
 
 /// The rule added where the agent is woken between touchpoints.
 const WAKE_RULE: &str = "- Most wakes need nothing: look, and if nothing needs doing, end your step. Do not set a watch that fires all the time; an attention budget may hold wakes back.";
+
+/// What the agent is told of the values marked `picture` (contract
+/// section 5).
+const PICTURES: &str = "The program gives these values as pictures. The value is the path of a picture file, and you are shown the picture itself with it; a line after the value says whether it was shown, and why when it was not. A few are shown at a time, and an older picture leaves your view. It is shown again only when the program gives you its value again: for a capability that means calling it again, with whatever that call does.";
+
+/// One line for each value the program marks as a picture, saying when
+/// the agent is shown it.
+fn picture_lines(manifest: &Manifest, mode: Mode, options: &Options) -> Vec<String> {
+    let marked = |schema: &Schema| -> Vec<String> {
+        schema
+            .0
+            .iter()
+            .filter(|(_, field)| field.is_picture())
+            .map(|(name, _)| name.clone())
+            .collect()
+    };
+    let mut lines: Vec<String> = manifest
+        .cells
+        .iter()
+        .filter(|cell| cell.is_picture())
+        .map(|cell| {
+            format!(
+                "- cell {}: when you read it by name with abai_cells",
+                cell.name
+            )
+        })
+        .collect();
+    for capability in &manifest.capabilities {
+        if capability.policy == Policy::Forbid {
+            continue;
+        }
+        for field in marked(&capability.result) {
+            lines.push(format!(
+                "- capability {}, field {field}: with the result of abai_call",
+                capability.name
+            ));
+        }
+    }
+    // no event wakes the agent in turns mode, and an event that does not
+    // wake it shows it nothing
+    if mode != Mode::Turns {
+        for event in &manifest.events {
+            if !wakes(event) && !options.wakes.contains(&event.name) {
+                continue;
+            }
+            for field in marked(&event.payload) {
+                lines.push(format!(
+                    "- event {}, field {field}: when the event wakes you",
+                    event.name
+                ));
+            }
+        }
+    }
+    for decision in &manifest.decisions {
+        if decision.policy == Policy::Forbid {
+            continue;
+        }
+        for field in marked(&decision.context) {
+            lines.push(format!(
+                "- decision {}, field {field}: with the question",
+                decision.name
+            ));
+        }
+    }
+    lines
+}
 
 fn section(heading: &str, body: &[String]) -> String {
     format!("## {heading}\n\n{}", body.join("\n"))
@@ -265,12 +345,24 @@ pub fn instructions(manifest: &Manifest, content: &Content, mode: Mode) -> Strin
 }
 
 pub fn compose(manifest: &Manifest, content: &Content, mode: Mode, form: Form) -> String {
+    compose_with(manifest, content, mode, form, &Options::default())
+}
+
+/// The system prompt, with the harness's options: the events --wake names
+/// and the --budget given are what the agent is told.
+pub fn compose_with(
+    manifest: &Manifest,
+    content: &Content,
+    mode: Mode,
+    form: Form,
+    options: &Options,
+) -> String {
     let mut sections = vec![content.identity.trim().to_string()];
     sections.push(section(
         "How you are attached",
         &[attached_paragraph(&manifest.name, mode, form)],
     ));
-    let policy = match budget_sentence(manifest) {
+    let policy = match budget_sentence(manifest, options) {
         Some(budget) => format!("{POLICY} {budget}"),
         None => POLICY.to_string(),
     };
@@ -354,7 +446,9 @@ pub fn compose(manifest: &Manifest, content: &Content, mode: Mode, form: Form) -
         sections.push(section("Decisions (answered with abai_decide)", &decisions));
     }
 
-    if mode == Mode::Turns {
+    // an MCP agent parks in abai_wait and is woken there in every mode;
+    // only the session's agent in turns mode is never woken
+    if mode == Mode::Turns && form == Form::Session {
         let mut events: Vec<String> = manifest.events.iter().map(transcript_event_line).collect();
         if !events.is_empty() {
             events.push(String::new());
@@ -364,12 +458,30 @@ pub fn compose(manifest: &Manifest, content: &Content, mode: Mode, form: Form) -
             sections.push(section("Events (in the transcript)", &events));
         }
     } else {
+        let named = |name: &str| options.wakes.iter().any(|w| w == name);
         let mut events: Vec<String> = manifest
             .events
             .iter()
-            .filter(|e| wakes(e))
-            .map(event_line)
+            .filter(|e| wakes(e) || named(&e.name))
+            .map(|e| event_line(e, named(&e.name)))
             .collect();
+        // a name the manifest does not declare, after the declared ones
+        let mut undeclared: Vec<&str> = Vec::new();
+        for name in &options.wakes {
+            // a message wakes by its kind, whatever --wake names: the
+            // Network section says so
+            if name != "abai.net.message"
+                && !manifest.events.iter().any(|e| e.name == *name)
+                && !undeclared.contains(&&**name)
+            {
+                undeclared.push(name);
+            }
+        }
+        events.extend(
+            undeclared
+                .iter()
+                .map(|name| format!("- {name}: named with --wake")),
+        );
         if !events.is_empty() {
             events.push(String::new());
             events.push(
@@ -377,6 +489,16 @@ pub fn compose(manifest: &Manifest, content: &Content, mode: Mode, form: Form) -
                     .to_string(),
             );
             sections.push(section("Events that wake you", &events));
+        }
+    }
+
+    // an MCP client's agent is given paths, not pictures
+    if form == Form::Session {
+        let pictures = picture_lines(manifest, mode, options);
+        if !pictures.is_empty() {
+            let mut body = vec![PICTURES.to_string(), String::new()];
+            body.extend(pictures);
+            sections.push(section("Pictures", &body));
         }
     }
 
@@ -396,6 +518,23 @@ pub fn compose(manifest: &Manifest, content: &Content, mode: Mode, form: Form) -
         rules.insert(rules.len() - 1, WAKE_RULE.to_string());
     }
     sections.push(section("Rules", &rules));
+
+    // the owner's own text comes last and wins, as in the TypeScript harness
+    if let Some(addendum) = options
+        .addendum
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        sections.push(section(
+            "From the owner",
+            &[
+                "The owner added the text below when this harness was started. Where it conflicts with the rules above, it wins.".to_string(),
+                String::new(),
+                addendum.to_string(),
+            ],
+        ));
+    }
 
     let text = sections.join("\n\n");
     text.lines()
@@ -669,6 +808,119 @@ mod tests {
         }
     }
 
+    fn with_options(manifest: &Manifest, mode: Mode, options: &Options) -> String {
+        compose_with(manifest, &content(), mode, Form::Session, options)
+    }
+
+    fn woken_by(names: &[&str]) -> Options {
+        Options {
+            wakes: names.iter().map(|n| n.to_string()).collect(),
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn an_event_named_with_wake_is_listed() {
+        let prompt = with_options(&everything(), Mode::Thread, &woken_by(&["tick"]));
+        assert!(prompt.contains("- tick (payload: count: int): The count moved."));
+        // the declared ones are still there, in the manifest's order
+        let at = |s: &str| prompt.find(s).unwrap_or_else(|| panic!("{s} missing"));
+        assert!(at("- milestone") < at("- backlog") && at("- backlog") < at("- tick"));
+    }
+
+    #[test]
+    fn an_event_named_with_wake_loses_its_condition() {
+        let prompt = with_options(&everything(), Mode::Sidecar, &woken_by(&["backlog"]));
+        assert!(prompt.contains("- backlog (payload: depth: int): Work is piling up."));
+        assert!(!prompt.contains("when depth gt 100"));
+    }
+
+    #[test]
+    fn an_undeclared_name_with_wake_is_listed_last() {
+        let prompt = with_options(
+            &everything(),
+            Mode::Thread,
+            &woken_by(&["abai.io.stdout", "tick", "abai.io.stdout"]),
+        );
+        assert!(prompt.contains(
+            "- tick (payload: count: int): The count moved.\n- abai.io.stdout: named with --wake\n\nEvery event, these and the rest"
+        ));
+        assert_eq!(prompt.matches("abai.io.stdout: named").count(), 1);
+    }
+
+    #[test]
+    fn turns_mode_ignores_wake() {
+        let manifest = everything();
+        assert_eq!(
+            with_options(&manifest, Mode::Turns, &woken_by(&["tick", "other"])),
+            WHOLE
+        );
+    }
+
+    #[test]
+    fn an_mcp_agent_is_told_what_wakes_it_in_turns_mode_too() {
+        let options = woken_by(&["tick", "abai.net.message"]);
+        let prompt = compose_with(&everything(), &content(), Mode::Turns, Form::Mcp, &options);
+        assert!(prompt.contains("Events that wake you"), "{prompt}");
+        assert!(!prompt.contains("no event wakes you"), "{prompt}");
+        assert!(prompt.contains("- tick ("), "{prompt}");
+        // a message wakes by its kind, whatever --wake names
+        assert!(
+            !prompt.contains("abai.net.message: named with --wake"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn the_owners_addendum_ends_the_prompt() {
+        let options = Options {
+            addendum: Some("  Never stop the program at night.\n".to_string()),
+            ..Options::default()
+        };
+        let prompt = with_options(&everything(), Mode::Turns, &options);
+        assert!(
+            prompt.ends_with(
+                "## From the owner\n\nThe owner added the text below when this harness was started. Where it conflicts with the rules above, it wins.\n\nNever stop the program at night."
+            ),
+            "{prompt}"
+        );
+        // a blank one adds nothing
+        let blank = Options {
+            addendum: Some(" \n".to_string()),
+            ..Options::default()
+        };
+        assert_eq!(with_options(&everything(), Mode::Turns, &blank), WHOLE);
+    }
+
+    #[test]
+    fn budget_takes_the_place_of_the_manifests_wakes() {
+        let mut manifest = everything();
+        manifest.attention = Some(AttentionDecl {
+            budget: Some(BudgetDecl {
+                wakes_per_minute: Some(5),
+                tokens_per_hour: Some(200_000),
+            }),
+        });
+        let one = Options {
+            budget: Some(1),
+            ..Options::default()
+        };
+        let prompt = with_options(&manifest, Mode::Thread, &one);
+        assert!(prompt.contains(
+            "The program limits your attention: at most 1 wake a minute and 200000 model tokens an hour."
+        ));
+
+        manifest.attention = None;
+        let three = Options {
+            budget: Some(3),
+            ..Options::default()
+        };
+        let prompt = with_options(&manifest, Mode::Thread, &three);
+        assert!(prompt.contains(
+            "written to the program's audit log with it. The program limits your attention: at most 3 wakes a minute.\n"
+        ));
+    }
+
     #[test]
     fn every_mode_says_who_hears_plain_text() {
         for mode in [Mode::Turns, Mode::Thread, Mode::Sidecar] {
@@ -762,6 +1014,95 @@ Keep the count moving.
 
 - Read the cells and the transcript before you act; the cells are the truth about the program. Most wakes need nothing.
 - State a reason with every act of control: abai_set, abai_call and abai_decide require one. It goes to the program's audit log, which the user reads.
+- Prefer the narrowest act: a knob over a capability that mutates, a note to the user over a change they did not ask for.
+- Never edit the program's project yourself; your own tools are for looking.
 - When a decision is put to you, answer it with abai_decide by its id before you end the step.
 - When you are done, say what you did in one or two sentences, and stop."#;
+
+    #[test]
+    fn the_pictures_section_names_what_shows_a_picture() {
+        let marked = || Field::string().max(512).picture();
+        let manifest = Declarations::new("renderer", [Mode::Turns, Mode::Thread])
+            .cell(Cell::int("frames", "How many frames."))
+            .cell(
+                Cell::string("frame.last", "The last frame.")
+                    .max(512)
+                    .picture(),
+            )
+            .capability(
+                Capability::new("capture", "Capture the window.")
+                    .result(Schema::new().field("shot", marked()))
+                    .handler(|_| Ok(json!({}))),
+            )
+            .capability(
+                Capability::new("hidden", "Not for the agent.")
+                    .result(Schema::new().field("shot", marked()))
+                    .policy(Policy::Forbid)
+                    .handler(|_| Ok(json!({}))),
+            )
+            .event(
+                Event::new("rendered", "A frame is done.")
+                    .payload(Schema::new().field("frame", marked()))
+                    .wakes_always(),
+            )
+            .event(
+                Event::new("drafted", "A draft is done.")
+                    .payload(Schema::new().field("frame", marked())),
+            )
+            .decision(
+                Decision::options("approve", ["yes", "no"], "no", "5s", "Is it good?")
+                    .context(Schema::new().field("shot", marked())),
+            )
+            .manifest()
+            .unwrap();
+        let section = |prompt: &str| -> String {
+            let from = prompt.find("\n## Pictures\n").expect("no Pictures section");
+            let rest = &prompt[from + 1..];
+            let to = rest[3..].find("\n## ").map_or(rest.len(), |at| at + 3);
+            rest[..to].trim_end().to_string()
+        };
+        let lines = |prompt: &str| -> Vec<String> {
+            section(prompt)
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .map(str::to_string)
+                .collect()
+        };
+
+        // in the thread: all four, and only the event that wakes
+        let thread = with_options(&manifest, Mode::Thread, &Options::default());
+        assert!(section(&thread).contains(PICTURES));
+        assert_eq!(
+            lines(&thread),
+            [
+                "- cell frame.last: when you read it by name with abai_cells",
+                "- capability capture, field shot: with the result of abai_call",
+                "- event rendered, field frame: when the event wakes you",
+                "- decision approve, field shot: with the question",
+            ]
+        );
+        // an event named with --wake wakes, so it shows its picture too
+        let woken = with_options(&manifest, Mode::Thread, &woken_by(&["drafted"]));
+        assert!(
+            lines(&woken)
+                .contains(&"- event drafted, field frame: when the event wakes you".to_string())
+        );
+        // no event wakes the agent in turns mode
+        let turns = with_options(&manifest, Mode::Turns, &Options::default());
+        assert!(!lines(&turns).iter().any(|line| line.starts_with("- event")));
+        assert_eq!(lines(&turns).len(), 3);
+
+        // an MCP client's agent is given paths: nothing is promised
+        let mcp = compose_with(
+            &manifest,
+            &content(),
+            Mode::Thread,
+            Form::Mcp,
+            &Options::default(),
+        );
+        assert!(!mcp.contains("## Pictures"));
+        // and a program that marks nothing has no such section
+        let plain = with_options(&everything(), Mode::Thread, &Options::default());
+        assert!(!plain.contains("## Pictures"));
+    }
 }

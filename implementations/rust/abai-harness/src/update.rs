@@ -96,6 +96,10 @@ pub struct Request<'a> {
     pub timeouts: Timeouts,
     /// One line to the person, on standard error.
     pub say: &'a mut dyn FnMut(&str),
+    /// The program's process id, for the audit line: this process when
+    /// the harness is linked into the program, the parent when the
+    /// updater runs as `abai-harness update`.
+    pub pid: u32,
 }
 
 impl std::fmt::Debug for Request<'_> {
@@ -1045,6 +1049,7 @@ pub fn run(request: Request) -> Outcome {
         now_ms,
         timeouts,
         say,
+        pid,
     } = request;
     let name = manifest.name.as_str();
     let skipped = |reason: String| Outcome::Skipped { reason };
@@ -1216,6 +1221,7 @@ pub fn run(request: Request) -> Outcome {
         );
         let mut log = AuditLog::open(path);
         let entry = Entry::new("update", &latest)
+            .pid(pid)
             .outcome(outcome)
             .value(
                 "value",
@@ -1855,6 +1861,7 @@ mod tests {
                 now_ms: NOW,
                 timeouts: TIMEOUTS,
                 say: &mut |line: &str| said.push(line.to_string()),
+                pid: std::process::id(),
             });
             (outcome, said)
         }
@@ -2027,6 +2034,15 @@ mod tests {
         assert_eq!(audit[0]["act"], "update");
         assert_eq!(audit[0]["name"], "0.2.0");
         assert_eq!(audit[0]["outcome"], "ok");
+        // the program's pid after the time, and no connection
+        let keys: Vec<&str> = audit[0]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(keys, ["ts", "pid", "act", "name", "outcome", "value"]);
+        assert_eq!(audit[0]["pid"], std::process::id());
         assert_eq!(
             audit[0]["value"],
             json!({"from": "0.1.0", "to": "0.2.0", "source": fx.shelf.source()})

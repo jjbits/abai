@@ -105,6 +105,108 @@ describe("WakeScheduler", () => {
 		expect(scheduler.due()).toBe(true);
 	});
 
+	test("a limit of zero never admits, and names no time when it would", () => {
+		const wakes = new WakeScheduler(0, () => 0);
+		wakes.note("event", "x");
+		expect(wakes.due()).toBe(false);
+		expect(wakes.nextAllowedIn(0)).toBeUndefined();
+		const tokens = new WakeScheduler(undefined, () => 0);
+		tokens.tokenBudget = 0;
+		expect(tokens.allowed(0)).toBe(false);
+		expect(tokens.nextAllowedIn(0)).toBeUndefined();
+		tokens.spent(5, 0);
+		expect(tokens.nextAllowedIn(0)).toBeUndefined();
+	});
+
+	test("with no token budget, any spend holds nothing back", () => {
+		const scheduler = new WakeScheduler(undefined, () => 0);
+		const ring = new TranscriptRing(render);
+		expect(scheduler.tokenBudget).toBeUndefined();
+		scheduler.spent(1e9, 0);
+		expect(scheduler.tokensUsed(0)).toBe(1e9);
+		expect(scheduler.allowed(0)).toBe(true);
+		expect(scheduler.nextAllowedIn(0)).toBeUndefined();
+		scheduler.note("event", "agent_end");
+		expect(scheduler.due()).toBe(true);
+		expect(scheduler.take(ring)).toBeDefined();
+	});
+
+	test("a spent token budget holds event wakes back; a decision is still due and taken", () => {
+		const scheduler = new WakeScheduler(undefined, () => 0);
+		const ring = new TranscriptRing(render);
+		scheduler.tokenBudget = 1000;
+		expect(scheduler.tokenBudget).toBe(1000);
+		scheduler.spent(999, 0);
+		expect(scheduler.allowed(0)).toBe(true);
+		scheduler.spent(1, 0);
+		expect(scheduler.tokensUsed(0)).toBe(1000);
+		expect(scheduler.allowed(0)).toBe(false);
+		scheduler.note("event", "agent_end");
+		expect(scheduler.due()).toBe(false);
+		expect(scheduler.take(ring)).toBeUndefined();
+		scheduler.note("decision", "decision d1 on_backlog due in 5s: on_backlog depth=20 workers=4");
+		expect(scheduler.due()).toBe(true);
+		const delivery = scheduler.take(ring);
+		expect(delivery?.decisions).toBe(1);
+		expect(delivery?.text).toContain("- decision d1 on_backlog");
+	});
+
+	test("the token window: the oldest spend leaves after an hour and the rest is under the budget", () => {
+		const minute = 60_000;
+		const scheduler = new WakeScheduler(undefined, () => 0);
+		scheduler.tokenBudget = 1000;
+		scheduler.spent(600, 0);
+		scheduler.spent(600, 30 * minute);
+		expect(scheduler.allowed(31 * minute)).toBe(false);
+		// the first spend leaves at 60 min, leaving 600, which is under 1000
+		expect(scheduler.nextAllowedIn(31 * minute)).toBe(29 * minute);
+		expect(scheduler.allowed(60 * minute)).toBe(true);
+		expect(scheduler.nextAllowedIn(60 * minute)).toBeUndefined();
+		expect(scheduler.tokensUsed(60 * minute)).toBe(600);
+	});
+
+	test("with both budgets spent, the wait is the longer of the two", () => {
+		const minute = 60_000;
+		const scheduler = new WakeScheduler(1, () => 0);
+		const ring = new TranscriptRing(render);
+		scheduler.tokenBudget = 1000;
+		// the wake budget: one delivery at t=0 frees at t=60 s
+		scheduler.note("event", "agent_end");
+		expect(scheduler.take(ring, 0)).toBeDefined();
+		// the token budget: spent at t=0, frees at t=60 min
+		scheduler.spent(1000, 0);
+		expect(scheduler.allowed(10_000)).toBe(false);
+		expect(scheduler.nextAllowedIn(10_000)).toBe(60 * minute - 10_000);
+		// the other way round: tokens free sooner than the wake window
+		const other = new WakeScheduler(1, () => 0);
+		other.tokenBudget = 1000;
+		other.spent(1000, 0);
+		other.note("event", "agent_end");
+		expect(other.allowed(60 * minute - 5_000)).toBe(false);
+		// wake budget is not spent yet, so record a delivery near the end of the token window
+		other.tokenBudget = undefined;
+		expect(other.take(ring, 60 * minute - 5_000)).toBeDefined();
+		other.tokenBudget = 1000;
+		// tokens free at 60 min (5 s away); the wake window frees at 61 min - 5 s (60 s away)
+		expect(other.nextAllowedIn(60 * minute - 5_000)).toBe(60_000);
+	});
+
+	test("zero and negative spends change nothing; spends older than an hour are dropped", () => {
+		const scheduler = new WakeScheduler(undefined, () => 0);
+		scheduler.tokenBudget = 10;
+		scheduler.spent(0, 0);
+		scheduler.spent(-5, 0);
+		expect(scheduler.tokensUsed(0)).toBe(0);
+		expect(scheduler.allowed(0)).toBe(true);
+		scheduler.spent(7, 0);
+		scheduler.spent(3, 1000);
+		expect(scheduler.tokensUsed(1000)).toBe(10);
+		expect(scheduler.allowed(1000)).toBe(false);
+		expect(scheduler.tokensUsed(3_600_000)).toBe(3);
+		expect(scheduler.allowed(3_600_000)).toBe(true);
+		expect(scheduler.tokensUsed(3_601_000)).toBe(0);
+	});
+
 	test("folds beyond the line cap and caps the transcript", () => {
 		const scheduler = new WakeScheduler(undefined, () => 0);
 		const ring = new TranscriptRing(render);

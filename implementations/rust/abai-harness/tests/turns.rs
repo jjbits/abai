@@ -217,7 +217,15 @@ fn declarations(root: &Path, seen: &Arc<Seen>) -> Declarations {
             "5s",
             "A plan for the next lap.",
         ))
+        .decision(Decision::options(
+            "quick",
+            ["a", "b"],
+            "a",
+            "300ms",
+            "A decision with little time.",
+        ))
         .turn(Turn::new("each_lap", "30s", "After a lap."))
+        .turn(Turn::new("short", "200ms", "A turn with little time."))
 }
 
 fn fixture_with(label: &str, options: Options, with_user: bool) -> Fixture {
@@ -241,7 +249,7 @@ fn fixture_with(label: &str, options: Options, with_user: bool) -> Fixture {
     let user = User::default();
     let (front_script, channel_user) = (script.clone(), user.clone());
     let linked = Linked {
-        front: Box::new(move |_, _, _| Ok(Box::new(Scripted(front_script.clone())))),
+        front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(front_script.clone())))),
         channel: Box::new(move || {
             with_user.then(|| Box::new(channel_user.clone()) as Box<dyn UserChannel>)
         }),
@@ -278,7 +286,7 @@ fn audit(fixture: &Fixture) -> Vec<Value> {
 /// The fields of an audit line that a test compares.
 fn brief(line: &Value) -> String {
     let mut text = format!("{} {} {}", line["act"], line["name"], line["outcome"]);
-    for key in ["source", "cause", "value", "consent", "count"] {
+    for key in ["cause", "value", "consent", "count"] {
         if let Some(value) = line.get(key) {
             text.push_str(&format!(" {key}={value}"));
         }
@@ -288,6 +296,22 @@ fn brief(line: &Value) -> String {
 
 fn briefs(fixture: &Fixture) -> Vec<String> {
     audit(fixture).iter().map(brief).collect()
+}
+
+/// The keys of an audit line, in the order they were written.
+fn keys(line: &Value) -> Vec<&str> {
+    line.as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect()
+}
+
+/// The keys every line of an act on the program starts with.
+fn head(rest: &[&'static str]) -> Vec<&'static str> {
+    let mut all = vec!["ts", "pid", "conn", "act", "name"];
+    all.extend_from_slice(rest);
+    all
 }
 
 #[test]
@@ -305,8 +329,8 @@ fn an_attach_writes_what_was_counted_while_nothing_was_attached() {
     assert_eq!(
         briefs(&f),
         [
-            "counter on_limit default cause=no_harness count=2",
-            "counter each_lap default cause=no_harness count=1",
+            "counters decision:on_limit default cause=no_harness count=2",
+            "counters turn:each_lap default cause=no_harness count=1",
         ]
     );
     // the counters start again
@@ -355,14 +379,14 @@ fn in_a_turn_the_agent_reads_cells_sets_a_knob_and_calls_a_capability() {
     assert_eq!(f.seen.count.load(Ordering::SeqCst), 0);
     assert_eq!(
         *f.user.asked.lock().unwrap(),
-        [r#"Call reset with {"to":0}? Reason: start over"#]
+        ["abai: reset\nSet the count back.\nParams: {\"to\":0}\nReason: start over"]
     );
     assert_eq!(
         briefs(&f),
         [
             "knob step ok value=5",
-            "call peek ok",
-            "call reset ok consent=approved",
+            "capability peek ok",
+            "capability reset ok consent=approved",
             "turn each_lap ok",
         ]
     );
@@ -391,11 +415,14 @@ fn a_confirm_act_needs_the_users_yes() {
     f.app.turn("each_lap").unwrap().give();
     assert_eq!(f.seen.resets.load(Ordering::SeqCst), 0);
     assert_eq!(f.app.knob::<i64>("limit").unwrap().get(), 20);
+    assert!(f.user.asked.lock().unwrap().iter().any(
+        |asked| asked == "abai: write limit\nWhere the count stops.\nValue: 20\nReason: sooner"
+    ));
     assert_eq!(
         briefs(&f)[..3],
         [
-            "call reset denied consent=denied",
-            "knob limit denied value=10 consent=denied",
+            "capability reset error cause=denied consent=denied",
+            "knob limit error cause=denied consent=denied",
             "knob limit ok value=20 consent=approved",
         ]
     );
@@ -429,7 +456,7 @@ fn with_no_user_a_confirm_act_is_denied_and_auto_stands_for_consent() {
     });
     trusted.app.turn("each_lap").unwrap().give();
     assert_eq!(trusted.seen.resets.load(Ordering::SeqCst), 1);
-    assert_eq!(briefs(&trusted)[0], "call reset ok consent=auto");
+    assert_eq!(briefs(&trusted)[0], "capability reset ok consent=auto");
 }
 
 #[test]
@@ -478,14 +505,22 @@ fn policy_and_the_declarations_bound_what_the_agent_may_do() {
     });
     f.app.turn("each_lap").unwrap().give();
     assert_eq!(f.app.knob::<i64>("step").unwrap().get(), 1);
-    // what policy stopped and what the program failed is on the record;
-    // what was never a valid act is not
+    // every refusal past the reason is on the record: what policy
+    // stopped, what the harness's options refused, what is not declared,
+    // what does not fit the declaration, and what the program failed
     assert_eq!(
         briefs(&f),
         [
-            "call wipe forbidden",
-            "call reset denied",
-            "call fail failed",
+            "capability wipe forbidden cause=forbidden",
+            "capability reset error cause=denied",
+            "capability nothing error cause=unknown",
+            "capability peek error cause=invalid",
+            "capability peek error cause=invalid",
+            "capability fail error cause=error",
+            "knob step error cause=invalid",
+            "knob step error cause=invalid",
+            "knob count error cause=invalid",
+            "knob nothing error cause=unknown",
             "turn each_lap ok",
         ]
     );
@@ -513,10 +548,11 @@ fn a_sized_knob_is_delivered_to_the_programs_handler() {
     f.app.turn("each_lap").unwrap().give();
     assert_eq!(*f.seen.labels.lock().unwrap(), ["tally"]);
     assert_eq!(
-        briefs(&f)[..2],
+        briefs(&f)[..3],
         [
             "knob label ok value=tally",
-            "knob label failed value=refuse"
+            "knob label error cause=error",
+            "knob label error cause=invalid",
         ]
     );
 }
@@ -579,6 +615,10 @@ fn a_decision_is_the_agents_answer_or_the_default_with_its_cause() {
     let careful = f.app.decision("careful").unwrap();
     assert_eq!(careful.ask(&()), Answer::Default(&json!("no")));
     assert_eq!(careful.ask(&()), Answer::Agent(json!("yes")));
+    assert_eq!(
+        f.user.asked.lock().unwrap().last().unwrap(),
+        "abai: decide careful\nAsked with the user's eye on it.\nAnswer: \"yes\"\nReason: it is safe"
+    );
 
     // an answer by schema
     f.script.then(|core, wake| {
@@ -600,12 +640,12 @@ fn a_decision_is_the_agents_answer_or_the_default_with_its_cause() {
     assert_eq!(
         briefs(&f),
         [
-            "decision on_limit ok source=agent value=wrap",
-            "decision on_limit default source=default cause=answered value=stop",
-            "decision never default source=default cause=forbidden value=a",
-            "decision careful default source=default cause=denied value=no consent=denied",
-            "decision careful ok source=agent value=yes consent=approved",
-            "decision plan ok source=agent value={steps:3}",
+            "decision on_limit agent value={option:wrap}",
+            "decision on_limit default cause=answered value={option:stop}",
+            "decision never default cause=forbidden",
+            "decision careful default cause=denied value={option:no} consent=denied",
+            "decision careful agent value={option:yes} consent=approved",
+            "decision plan agent value={changed:true}",
         ]
     );
     assert_eq!(audit(&f)[0]["reason"], "there is room");
@@ -675,7 +715,7 @@ fn a_model_that_cannot_be_reached_detaches_the_harness() {
     assert!(!f.app.region().attached());
     assert_eq!(
         briefs(&f),
-        ["decision on_limit default source=default cause=detached value=stop"]
+        ["decision on_limit default cause=detached value={option:stop}"]
     );
 
     // from here on the program is the plain program
@@ -695,7 +735,7 @@ fn an_attach_fails_at_once_when_the_front_cannot_be_made() {
     std::fs::write(dir.join("abai/identity.md"), "You are.\n").unwrap();
     let seen = Arc::new(Seen::default());
     let linked = Linked {
-        front: Box::new(|_, _, _| Err("no model is configured".to_string())),
+        front: Box::new(|_, _, _, _| Err("no model is configured".to_string())),
         channel: Box::new(|| None),
         options: Options::default(),
         home: None,
@@ -733,7 +773,7 @@ fn an_answer_on_file_does_not_apply_when_the_harness_detaches() {
     );
     assert_eq!(
         briefs(&f),
-        ["decision on_limit default source=default cause=detached value=stop"]
+        ["decision on_limit default cause=detached value={option:stop}"]
     );
     // nobody was asked to confirm anything on the way out
     assert!(f.user.asked.lock().unwrap().is_empty());
@@ -761,7 +801,7 @@ fn a_confirm_decision_with_nobody_to_ask_is_its_default_at_once() {
     assert!(f.script.wakes.lock().unwrap().is_empty());
     assert_eq!(
         briefs(&f),
-        ["decision careful default source=default cause=denied value=no consent=denied"]
+        ["decision careful default cause=denied value={option:no} consent=denied"]
     );
 }
 
@@ -784,7 +824,7 @@ fn an_agent_that_offers_only_invalid_answers_leaves_the_cause_invalid() {
     );
     assert_eq!(
         briefs(&f),
-        ["decision on_limit default source=default cause=invalid value=stop"]
+        ["decision on_limit default cause=invalid value={option:stop}"]
     );
 }
 
@@ -800,7 +840,7 @@ fn a_handler_that_reaches_a_touchpoint_gets_the_default_and_no_deadlock() {
     // nobody audited the inner decision, so it was counted
     let word = f.app.region().layout.decision_counter("on_limit").unwrap();
     assert_eq!(f.app.region()[word].load(Ordering::Relaxed), 1);
-    assert_eq!(briefs(&f), ["call nested ok", "turn each_lap ok"]);
+    assert_eq!(briefs(&f), ["capability nested ok", "turn each_lap ok"]);
 }
 
 #[test]
@@ -816,7 +856,7 @@ fn a_front_that_panics_detaches_the_harness() {
     assert!(!f.app.region().attached());
     assert_eq!(
         briefs(&f),
-        ["decision on_limit default source=default cause=detached value=stop"]
+        ["decision on_limit default cause=detached value={option:stop}"]
     );
     // and a new attach starts a new harness
     f.script.then(|_, _| {});
@@ -855,7 +895,7 @@ fn a_run_that_fell_back_to_the_default_mode_is_on_the_record() {
         let seen = Arc::new(Seen::default());
         let script = f.script.clone();
         let linked = Linked {
-            front: Box::new(move |_, _, _| Ok(Box::new(Scripted(script.clone())))),
+            front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(script.clone())))),
             channel: Box::new(|| None),
             options: Options::default(),
             home: None,
@@ -870,6 +910,306 @@ fn a_run_that_fell_back_to_the_default_mode_is_on_the_record() {
     assert!(f.app.attach());
     assert_eq!(
         briefs(&f),
-        ["counter fallback default cause=undeclared_mode count=1"]
+        ["counters abai.mode_fallback default cause=mode_fallback count=1"]
+    );
+    assert_eq!(
+        keys(&audit(&f)[0]),
+        ["ts", "pid", "act", "name", "outcome", "cause", "count"]
+    );
+}
+
+#[test]
+fn knob_and_capability_lines_have_the_typescript_fields_in_order() {
+    let f = fixture("lines-acts");
+    assert!(f.app.attach());
+    *f.user.confirms.lock().unwrap() = vec![false];
+    f.script.then(|core, _| {
+        core.set("step", &json!(5), "the count is slow").unwrap();
+        assert!(core.set("step", &json!(101), "faster").is_err());
+        assert!(core.set("limit", &json!(10), "sooner").is_err());
+        core.call("peek", &Value::Null, "to see").unwrap();
+        assert!(core.call("nothing", &json!({"a": 1}), "to try").is_err());
+        assert!(core.call("peek", &json!({"x": 1}), "to try").is_err());
+        assert!(core.call("wipe", &Value::Null, "to clean").is_err());
+    });
+    assert!(f.app.turn("each_lap").unwrap().give());
+    let lines = audit(&f);
+    assert_eq!(lines.len(), 8, "{lines:?}");
+    let pid = std::process::id();
+    for line in &lines {
+        assert_eq!(line["pid"], pid);
+        assert_eq!(line["conn"], "direct");
+        assert!(line["ms"].is_u64(), "{line}");
+    }
+
+    let ok = &lines[0];
+    assert_eq!(keys(ok), head(&["value", "outcome", "reason", "ms"]));
+    assert_eq!(
+        (
+            &ok["act"],
+            &ok["name"],
+            &ok["value"],
+            &ok["outcome"],
+            &ok["reason"]
+        ),
+        (
+            &json!("knob"),
+            &json!("step"),
+            &json!(5),
+            &json!("ok"),
+            &json!("the count is slow")
+        )
+    );
+
+    let invalid = &lines[1];
+    assert_eq!(
+        keys(invalid),
+        head(&["outcome", "cause", "reason", "error", "ms"])
+    );
+    assert_eq!(invalid["outcome"], "error");
+    assert_eq!(invalid["cause"], "invalid");
+    assert_eq!(invalid["error"], "101 is outside the range 1 to 100");
+
+    let denied = &lines[2];
+    assert_eq!(
+        keys(denied),
+        head(&["outcome", "cause", "consent", "reason", "error", "ms"])
+    );
+    assert_eq!(
+        (
+            &denied["name"],
+            &denied["cause"],
+            &denied["consent"],
+            &denied["error"]
+        ),
+        (
+            &json!("limit"),
+            &json!("denied"),
+            &json!("denied"),
+            &json!("the user did not consent")
+        )
+    );
+
+    let called = &lines[3];
+    // params the agent did not give are not on the line
+    assert_eq!(keys(called), head(&["outcome", "reason", "ms"]));
+    assert_eq!(
+        (&called["act"], &called["name"], &called["outcome"]),
+        (&json!("capability"), &json!("peek"), &json!("ok"))
+    );
+
+    let refused = head(&["params", "outcome", "reason", "error", "cause", "ms"]);
+    let unknown = &lines[4];
+    assert_eq!(keys(unknown), refused);
+    assert_eq!(
+        (
+            &unknown["params"],
+            &unknown["outcome"],
+            &unknown["cause"],
+            &unknown["error"]
+        ),
+        (
+            &json!({"a": 1}),
+            &json!("error"),
+            &json!("unknown"),
+            &json!("nothing is not a capability")
+        )
+    );
+    let bad_params = &lines[5];
+    assert_eq!(keys(bad_params), refused);
+    assert_eq!(
+        (
+            &bad_params["outcome"],
+            &bad_params["cause"],
+            &bad_params["error"]
+        ),
+        (
+            &json!("error"),
+            &json!("invalid"),
+            &json!("params: x is not declared")
+        )
+    );
+    let forbidden = &lines[6];
+    // called with no params: none on the line
+    assert_eq!(
+        keys(forbidden),
+        head(&["outcome", "reason", "error", "cause", "ms"])
+    );
+    assert_eq!(
+        (
+            &forbidden["name"],
+            &forbidden["outcome"],
+            &forbidden["cause"]
+        ),
+        (&json!("wipe"), &json!("forbidden"), &json!("forbidden"))
+    );
+
+    let turn = &lines[7];
+    assert_eq!(keys(turn), head(&["outcome", "ms"]));
+    assert_eq!(
+        (&turn["act"], &turn["outcome"]),
+        (&json!("turn"), &json!("ok"))
+    );
+}
+
+#[test]
+fn decision_lines_have_the_typescript_fields_in_order() {
+    let f = fixture("lines-decisions");
+    assert!(f.app.attach());
+    f.script.then(|core, wake| {
+        let Wake::Decision { id, .. } = wake else {
+            panic!("a decision");
+        };
+        core.decide(id, &json!("wrap"), "there is room").unwrap();
+    });
+    assert_eq!(
+        f.app
+            .decision("on_limit")
+            .unwrap()
+            .ask(&json!({"count": 1})),
+        Answer::Agent(json!("wrap"))
+    );
+    // the agent's step outlasts the decision's time
+    f.script
+        .then(|_, _| std::thread::sleep(Duration::from_millis(400)));
+    assert_eq!(
+        f.app.decision("quick").unwrap().ask(&()),
+        Answer::Default(&json!("a"))
+    );
+    assert_eq!(f.app.decision("never").unwrap().ask(&()).as_str(), "a");
+
+    let lines = audit(&f);
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    let agent = &lines[0];
+    assert_eq!(
+        keys(agent),
+        head(&["id", "value", "outcome", "reason", "ms"])
+    );
+    assert_eq!(
+        (
+            &agent["id"],
+            &agent["value"],
+            &agent["outcome"],
+            &agent["reason"]
+        ),
+        (
+            &json!("d1"),
+            &json!({"option": "wrap"}),
+            &json!("agent"),
+            &json!("there is room")
+        )
+    );
+    let late = &lines[1];
+    assert_eq!(keys(late), head(&["id", "value", "outcome", "cause", "ms"]));
+    assert_eq!(
+        (
+            &late["name"],
+            &late["id"],
+            &late["value"],
+            &late["outcome"],
+            &late["cause"]
+        ),
+        (
+            &json!("quick"),
+            &json!("d2"),
+            &json!({"option": "a"}),
+            &json!("default"),
+            &json!("timeout")
+        )
+    );
+    assert!(late["ms"].as_u64().unwrap() >= 300, "{late}");
+    // policy forbid settles before the agent sees it: there is no id
+    let forbidden = &lines[2];
+    assert_eq!(keys(forbidden), head(&["outcome", "cause"]));
+    assert_eq!(
+        (&forbidden["outcome"], &forbidden["cause"]),
+        (&json!("default"), &json!("forbidden"))
+    );
+}
+
+#[test]
+fn a_decisions_answer_itself_is_never_on_the_record() {
+    let f = fixture("summary");
+    assert!(f.app.attach());
+    f.script.then(|core, wake| {
+        let Wake::Decision { id, .. } = wake else {
+            panic!("a decision");
+        };
+        core.decide(
+            id,
+            &json!({"steps": 3, "note": "xyzzy-plugh-secret"}),
+            "a plan",
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        f.app.decision("plan").unwrap().ask(&()),
+        Answer::Agent(json!({"steps": 3, "note": "xyzzy-plugh-secret"}))
+    );
+    let text = std::fs::read_to_string(f.dir.join("audit.jsonl")).unwrap();
+    assert!(!text.contains("xyzzy"), "{text}");
+    assert_eq!(audit(&f)[0]["value"], json!({"changed": true}));
+}
+
+#[test]
+fn a_turn_past_its_deadline_is_a_default_by_timeout() {
+    let f = fixture("late-turn");
+    assert!(f.app.attach());
+    f.script
+        .then(|_, _| std::thread::sleep(Duration::from_millis(300)));
+    f.app.turn("short").unwrap().give();
+    let lines = audit(&f);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let late = &lines[0];
+    assert_eq!(keys(late), head(&["outcome", "cause", "ms"]));
+    assert_eq!(
+        (
+            &late["act"],
+            &late["name"],
+            &late["outcome"],
+            &late["cause"]
+        ),
+        (
+            &json!("turn"),
+            &json!("short"),
+            &json!("default"),
+            &json!("timeout")
+        )
+    );
+    assert!(late["ms"].as_u64().unwrap() >= 200, "{late}");
+}
+
+#[test]
+fn counter_lines_have_no_connection() {
+    let f = fixture("lines-counters");
+    f.app
+        .decision("on_limit")
+        .unwrap()
+        .ask(&json!({"count": 1}));
+    assert!(f.app.attach());
+    let lines = audit(&f);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let counter = &lines[0];
+    assert_eq!(
+        keys(counter),
+        ["ts", "pid", "act", "name", "outcome", "cause", "count"]
+    );
+    assert_eq!(
+        (
+            &counter["pid"],
+            &counter["act"],
+            &counter["name"],
+            &counter["outcome"],
+            &counter["cause"],
+            &counter["count"]
+        ),
+        (
+            &json!(std::process::id()),
+            &json!("counters"),
+            &json!("decision:on_limit"),
+            &json!("default"),
+            &json!("no_harness"),
+            &json!(1)
+        )
     );
 }

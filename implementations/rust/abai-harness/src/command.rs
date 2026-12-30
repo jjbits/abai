@@ -16,14 +16,21 @@ use crate::cli;
 use crate::embedded::linked;
 use crate::sidecar::{SESSION_ENDED, Then, serve};
 
-const USAGE: &str = "usage: abai-harness run [--auto] [--deny-mutate] -- PROGRAM ARGS
+const USAGE: &str = "usage: abai-harness run [OPTIONS] -- PROGRAM ARGS
        abai-harness list [--json]
-       abai-harness attach (PID | NAME | --socket PATH) [--auto] [--deny-mutate]
-       abai-harness session (PID | NAME) [--auto] [--deny-mutate]
-       abai-harness mcp (PID | NAME | --socket PATH) [--deny-mutate]
+       abai-harness attach (PID | NAME | --socket PATH) [OPTIONS]
+       abai-harness session (PID | NAME) [OPTIONS]
+       abai-harness mcp (PID | NAME | --socket PATH) [--deny-mutate] [--budget N] [--wake EVENT,...]
        abai-harness config ...
        abai-harness doctor [--json]
-       abai-harness --version";
+       abai-harness help
+       abai-harness --version
+
+options for run, attach and session:
+  --auto              allow mutate calls without asking the person
+  --deny-mutate       refuse mutate calls
+  --budget N          wakes per minute, in place of the manifest's budget
+  --wake EVENT,...    events that wake the agent beyond the manifest's wakes";
 
 fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
@@ -35,6 +42,10 @@ pub fn run(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("--version") | Some("-V") => {
             println!("{}", crate::version_line());
+            0
+        }
+        Some("help") | Some("--help") | Some("-h") => {
+            println!("{USAGE}");
             0
         }
         Some("list") => list(rest),
@@ -151,9 +162,12 @@ fn attach(args: &[String], then: Then) -> i32 {
     let mut target: Option<&str> = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
+        match harness_option(arg, &mut rest, &mut harness.options) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(reason) => return usage(&reason),
+        }
         match arg.as_str() {
-            "--auto" => harness.options.auto = true,
-            "--deny-mutate" => harness.options.deny_mutate = true,
             "--socket" if then == Then::Serve => match rest.next() {
                 Some(path) => socket = Some(PathBuf::from(path)),
                 None => {
@@ -167,6 +181,9 @@ fn attach(args: &[String], then: Then) -> i32 {
                 return 2;
             }
         }
+    }
+    if let Err(code) = one_of_auto_and_deny_mutate(&harness.options) {
+        return code;
     }
     let socket = match (socket, target) {
         (Some(socket), None) => socket,
@@ -204,8 +221,15 @@ fn mcp(args: &[String]) -> i32 {
     let mut target: Option<&str> = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
+        // the client consents for the person: --auto is not one of mcp's
+        if arg != "--auto" {
+            match harness_option(arg, &mut rest, &mut options) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(reason) => return usage(&reason),
+            }
+        }
         match arg.as_str() {
-            "--deny-mutate" => options.deny_mutate = true,
             "--socket" => match rest.next() {
                 Some(path) => socket = Some(PathBuf::from(path)),
                 None => {
@@ -240,27 +264,29 @@ fn mcp(args: &[String]) -> i32 {
     }
 }
 
-/// `run [--auto] [--deny-mutate] -- PROGRAM ARGS`: sidecar launch.
+/// `run [OPTIONS] -- PROGRAM ARGS`: sidecar launch.
 fn run_program(args: &[String]) -> i32 {
     let mut harness = linked();
-    let mut rest = args;
+    let mut rest = args.iter();
     let command = loop {
-        match rest.split_first() {
-            Some((flag, more)) if flag == "--auto" => {
-                harness.options.auto = true;
-                rest = more;
-            }
-            Some((flag, more)) if flag == "--deny-mutate" => {
-                harness.options.deny_mutate = true;
-                rest = more;
-            }
-            Some((dashes, command)) if dashes == "--" && !command.is_empty() => break command,
-            _ => {
-                eprintln!("abai-harness: run takes -- and the program's command\n{USAGE}");
-                return 2;
+        let Some(arg) = rest.next() else {
+            return usage("run takes -- and the program's command");
+        };
+        if arg == "--" {
+            match rest.as_slice() {
+                [] => return usage("run takes -- and the program's command"),
+                command => break command,
             }
         }
+        match harness_option(arg, &mut rest, &mut harness.options) {
+            Ok(true) => {}
+            Ok(false) => return usage("run takes -- and the program's command"),
+            Err(reason) => return usage(&reason),
+        }
     };
+    if let Err(code) = one_of_auto_and_deny_mutate(&harness.options) {
+        return code;
+    }
     match crate::launch::launch(command, &harness) {
         Ok(code) => code,
         Err(reason) => {
@@ -268,6 +294,72 @@ fn run_program(args: &[String]) -> i32 {
             1
         }
     }
+}
+
+/// Say a usage error and the usage, and give its exit code.
+fn usage(reason: &str) -> i32 {
+    eprintln!("abai-harness: {reason}\n{USAGE}");
+    2
+}
+
+/// The value after `flag`; another flag is not one.
+fn flag_value<'a>(
+    rest: &mut impl Iterator<Item = &'a String>,
+    flag: &str,
+) -> Result<&'a String, String> {
+    rest.next()
+        .filter(|value| !value.starts_with("--"))
+        .ok_or_else(|| format!("{flag} needs a value"))
+}
+
+/// One of the options run, attach, session and mcp share, taking its
+/// value from `rest`. Ok(false) when `arg` is not one of them.
+fn harness_option<'a>(
+    arg: &str,
+    rest: &mut impl Iterator<Item = &'a String>,
+    options: &mut crate::core::Options,
+) -> Result<bool, String> {
+    match arg {
+        "--auto" => options.auto = true,
+        "--deny-mutate" => options.deny_mutate = true,
+        "--budget" => {
+            let value = flag_value(rest, "--budget")?;
+            // 0 is refused, as in the TypeScript harness: a budget that never allows a wake is a mistake
+            let budget = value
+                .parse::<u32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| {
+                    format!("--budget needs a positive integer of wakes per minute (got {value})")
+                })?;
+            options.budget = Some(budget);
+        }
+        "--wake" => {
+            let value = flag_value(rest, "--wake")?;
+            let names: Vec<String> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(String::from)
+                .collect();
+            if names.is_empty() {
+                return Err("--wake needs one event name or more".to_string());
+            }
+            options.wakes = names;
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
+/// `--auto` consents to everything and `--deny-mutate` refuses what
+/// changes the program: a run takes one of them, not both.
+fn one_of_auto_and_deny_mutate(options: &crate::core::Options) -> Result<(), i32> {
+    if options.auto && options.deny_mutate {
+        eprintln!("abai-harness: --auto and --deny-mutate exclude each other\n{USAGE}");
+        return Err(2);
+    }
+    Ok(())
 }
 
 /// A leading `--program NAME`, which a program's entry passes so the
@@ -329,6 +421,8 @@ fn update(args: &[String]) -> i32 {
             now_ms: abai_stub::time::now_ms(),
             timeouts: crate::update::Timeouts::default(),
             say: &mut say,
+            // the program runs this binary and waits for it
+            pid: std::os::unix::process::parent_id(),
         })
     } else {
         crate::update::Outcome::Skipped {
@@ -354,6 +448,19 @@ fn doctor(args: &[String]) -> i32 {
         required: Some(required),
         doc: String::new(),
     });
+    // a program that declares `update` hands over where it runs from,
+    // and its manifest on standard input
+    // (`--update` is the entry's own flag: by hand it waits on standard input)
+    let (with_update, args) = match args {
+        [flag, rest @ ..] if flag == "--update" => (true, rest),
+        _ => (false, args),
+    };
+    let (update_exe, args) = match args {
+        [flag, exe, rest @ ..] if with_update && flag == "--update-exe" => {
+            (Some(PathBuf::from(exe)), rest)
+        }
+        _ => (None, args),
+    };
     let as_json = match args {
         [] => false,
         [flag] if flag == "--json" => true,
@@ -368,6 +475,33 @@ fn doctor(args: &[String]) -> i32 {
         program,
         declared.as_ref(),
     ));
+    // what a program that declares `update` is told of it, as the linked
+    // harness's doctor says it; none of it is a failed check
+    if with_update {
+        let mut text = String::new();
+        let manifest = std::io::Read::read_to_string(&mut std::io::stdin(), &mut text)
+            .map_err(|error| error.to_string())
+            .and_then(|_| {
+                serde_json::from_str::<abai_stub::manifest::Manifest>(&text)
+                    .map_err(|error| error.to_string())
+            });
+        let check = match manifest {
+            Ok(manifest) => crate::update::status(&manifest, &process_env, update_exe.as_deref())
+                .map(|detail| (abai_stub::doctor::CheckStatus::Ok, detail)),
+            // the other checks stand: only this one could not be made
+            Err(error) => Some((
+                abai_stub::doctor::CheckStatus::Skip,
+                format!("the program's manifest could not be read: {error}"),
+            )),
+        };
+        if let Some((status, detail)) = check {
+            checks.push(abai_stub::doctor::DoctorCheck {
+                name: "update".to_string(),
+                status,
+                detail,
+            });
+        }
+    }
     let failed = checks
         .iter()
         .any(|check| check.status == abai_stub::doctor::CheckStatus::Fail);
@@ -387,4 +521,55 @@ fn doctor(args: &[String]) -> i32 {
         }
     }
     i32::from(failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::Options;
+
+    fn parse(args: &[&str]) -> Result<Options, String> {
+        let args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
+        let mut options = Options::default();
+        let mut rest = args.iter();
+        while let Some(arg) = rest.next() {
+            if !harness_option(arg, &mut rest, &mut options)? {
+                return Err(format!("not an option: {arg}"));
+            }
+        }
+        Ok(options)
+    }
+
+    #[test]
+    fn budget_and_wake_set_the_options() {
+        let options = parse(&["--budget", "7", "--wake", " a, ,b ", "--auto"]).unwrap();
+        assert_eq!(options.budget, Some(7));
+        assert_eq!(options.wakes, ["a", "b"]);
+        assert!(options.auto);
+        // the last --wake is the list
+        assert_eq!(parse(&["--wake", "a", "--wake", "c"]).unwrap().wakes, ["c"]);
+    }
+
+    #[test]
+    fn a_bad_budget_or_an_empty_wake_list_is_refused() {
+        for args in [
+            &["--budget", "-1"][..],
+            &["--budget", "0"][..],
+            &["--budget", "2.5"][..],
+            &["--budget", "4294967296"][..],
+            &["--budget"][..],
+            &["--budget", "--auto"][..],
+            &["--wake", ""][..],
+            &["--wake", ", ,"][..],
+            &["--wake"][..],
+            &["--wake", "--auto"][..],
+        ] {
+            assert!(parse(args).is_err(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_not_a_harness_option_is_left_to_the_verb() {
+        assert!(parse(&["--socket"]).unwrap_err().contains("not an option"));
+    }
 }

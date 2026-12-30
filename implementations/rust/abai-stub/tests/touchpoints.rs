@@ -90,7 +90,7 @@ impl Embedded for Linked {
 
     fn doctor(&self, _: Arc<StubCore>) -> Option<Vec<abai_stub::doctor::DoctorCheck>> {
         Some(vec![abai_stub::doctor::DoctorCheck {
-            name: "model".to_string(),
+            name: "online".to_string(),
             status: abai_stub::doctor::CheckStatus::Fail,
             detail: "no model is configured".to_string(),
         }])
@@ -400,7 +400,7 @@ fn doctor_asks_the_linked_harness_about_the_model_unless_offline() {
     let model = online.checks.last().unwrap();
     assert_eq!(
         (model.name.as_str(), model.status),
-        ("model", CheckStatus::Fail)
+        ("online", CheckStatus::Fail)
     );
     assert!(!online.ok);
     let offline = run(false);

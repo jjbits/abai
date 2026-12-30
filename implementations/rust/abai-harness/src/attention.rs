@@ -86,6 +86,21 @@ fn number_difference(a: &Value, b: &Value) -> Option<f64> {
     Some(a.as_f64()? - b.as_f64()?)
 }
 
+/// How `a` stands to `b` for a watch: below zero when less, above when
+/// more. Two numbers by their difference, two strings by their order, as
+/// the TypeScript harness compares them; anything else has no order.
+fn watch_order(a: &Value, b: &Value) -> Option<f64> {
+    if let (Some(a), Some(b)) = (a.as_str(), b.as_str()) {
+        // by UTF-16 code units, which is how JavaScript orders strings
+        return Some(match a.encode_utf16().cmp(b.encode_utf16()) {
+            std::cmp::Ordering::Less => -1.0,
+            std::cmp::Ordering::Equal => 0.0,
+            std::cmp::Ordering::Greater => 1.0,
+        });
+    }
+    number_difference(a, b)
+}
+
 fn compare_holds(op: CompareOp, actual: &Value, value: &Value) -> bool {
     match op {
         CompareOp::Eq => json_equal(actual, value),
@@ -208,13 +223,12 @@ impl Watch {
                 None => false,
             },
             WatchOp::Eq | WatchOp::Ne | WatchOp::Gt | WatchOp::Lt => {
-                let op = match self.op {
-                    WatchOp::Eq => CompareOp::Eq,
-                    WatchOp::Ne => CompareOp::Ne,
-                    WatchOp::Gt => CompareOp::Gt,
-                    _ => CompareOp::Lt,
+                let holds = match self.op {
+                    WatchOp::Eq => compare_holds(CompareOp::Eq, current, &self.value),
+                    WatchOp::Ne => compare_holds(CompareOp::Ne, current, &self.value),
+                    WatchOp::Gt => watch_order(current, &self.value).is_some_and(|d| d > 0.0),
+                    _ => watch_order(current, &self.value).is_some_and(|d| d < 0.0),
                 };
-                let holds = compare_holds(op, current, &self.value);
                 let fires = holds && !self.held;
                 self.held = holds;
                 fires
@@ -242,19 +256,16 @@ impl Watch {
     }
 }
 
-/// Whether a number moved across `value` between `last` and `current`: from one strict
-/// side to the other, or onto `value` from either side.
+/// Whether the cell moved across `value` between `last` and `current`, as
+/// the TypeScript harness has it: `value` itself counts with the side
+/// above, so the watch fires from below onto or past `value`, and from
+/// `value` or above to below it. Numbers and strings; anything else never.
 fn crossed(last: &Value, current: &Value, value: &Value) -> bool {
-    let (before, after) = match (
-        number_difference(last, value),
-        number_difference(current, value),
-    ) {
-        (Some(b), Some(a)) => (b, a),
-        _ => return false,
+    let (Some(before), Some(after)) = (watch_order(last, value), watch_order(current, value))
+    else {
+        return false;
     };
-    (before < 0.0 && after > 0.0)
-        || (before > 0.0 && after < 0.0)
-        || (after == 0.0 && before != 0.0)
+    (before < 0.0 && after >= 0.0) || (before >= 0.0 && after < 0.0)
 }
 
 /// A timer the agent set for itself.
@@ -321,6 +332,29 @@ impl Budget {
     fn tokens_blocked(&self) -> bool {
         self.tokens_per_hour
             .is_some_and(|limit| self.tokens_in_window() >= limit)
+    }
+
+    /// The limits and what is used of them at `now`, for `abai_status`:
+    /// the wakes delivered in the last minute and the tokens spent in the
+    /// last hour. A limit that is not declared is null.
+    pub fn status(&self, now: Instant) -> serde_json::Value {
+        let wakes = self
+            .wakes
+            .iter()
+            .filter(|t| now.saturating_duration_since(**t) < WAKE_WINDOW)
+            .count();
+        let tokens: u64 = self
+            .spends
+            .iter()
+            .filter(|(t, _)| now.saturating_duration_since(*t) < TOKEN_WINDOW)
+            .map(|(_, n)| *n)
+            .sum();
+        serde_json::json!({
+            "wakes_per_minute": self.wakes_per_minute,
+            "wakes_used": wakes,
+            "tokens_per_hour": self.tokens_per_hour,
+            "tokens_used": tokens,
+        })
     }
 
     /// Whether a wake may be delivered now. A limit that is None never holds anything back.
@@ -551,7 +585,7 @@ mod tests {
     }
 
     #[test]
-    fn gt_and_lt_compare_numbers_only() {
+    fn gt_and_lt_order_two_numbers_or_two_strings() {
         let t0 = Instant::now();
         let s = Duration::from_secs(1);
         let mut gt = Watch::new("temp", WatchOp::Gt, json!(10), s, t0);
@@ -573,6 +607,31 @@ mod tests {
         assert_eq!(text.look(&json!("zzzz"), 2, t0 + s), None);
         let mut text_value = Watch::new("n", WatchOp::Lt, json!("a"), s, t0);
         assert_eq!(text_value.look(&json!(1), 1, t0), None);
+        // two strings have an order
+        let mut words = Watch::new("name", WatchOp::Gt, json!("m"), s, t0);
+        assert_eq!(words.look(&json!("a"), 1, t0), None);
+        assert_eq!(
+            words.look(&json!("z"), 2, t0 + s),
+            Some("watch name gt \"m\": now \"z\"".to_string())
+        );
+        let mut under = Watch::new("name", WatchOp::Lt, json!("m"), s, t0);
+        assert_eq!(under.look(&json!("z"), 1, t0), None);
+        assert!(under.look(&json!("a"), 2, t0 + s).is_some());
+        // as JavaScript orders them: U+FF5E is above an emoji's first code unit
+        let mut wide = Watch::new("name", WatchOp::Gt, json!("\u{1F600}"), s, t0);
+        assert!(wide.look(&json!("\u{FF5E}"), 1, t0).is_some());
+        // a cell that turns from a number into a string has no order with the value
+        let mut turned = Watch::new("level", WatchOp::Crossed, json!(50), s, t0);
+        assert_eq!(turned.look(&json!(40), 1, t0), None);
+        assert_eq!(turned.look(&json!("60"), 2, t0 + s), None);
+        assert_eq!(turned.look(&json!(60), 3, t0 + s * 2), None);
+        let mut down = Watch::new("name", WatchOp::Crossed, json!("m"), s, t0);
+        assert_eq!(down.look(&json!("z"), 1, t0), None);
+        assert_eq!(down.look(&json!("m"), 2, t0 + s), None);
+        assert!(down.look(&json!("a"), 3, t0 + s * 2).is_some());
+        let mut over = Watch::new("name", WatchOp::Crossed, json!("m"), s, t0);
+        assert_eq!(over.look(&json!("a"), 1, t0), None);
+        assert!(over.look(&json!("m"), 2, t0 + s).is_some());
     }
 
     #[test]
@@ -582,7 +641,11 @@ mod tests {
         let mut w = Watch::new("level", WatchOp::Crossed, json!(50), s, t0);
         // The first look only records, even when the value is on the line.
         assert_eq!(w.look(&json!(50), 1, t0), None);
-        assert_eq!(w.look(&json!(40), 2, t0 + s), None);
+        // The value itself counts with the side above: leaving it downward is a crossing.
+        assert_eq!(
+            w.look(&json!(40), 2, t0 + s),
+            Some("watch level crossed 50: now 40".to_string())
+        );
         assert_eq!(w.look(&json!(45), 3, t0 + s * 2), None);
         assert_eq!(
             w.look(&json!(60), 4, t0 + s * 3),
@@ -593,11 +656,11 @@ mod tests {
             w.look(&json!(30), 6, t0 + s * 5),
             Some("watch level crossed 50: now 30".to_string())
         );
-        // Landing exactly on the value fires; leaving it does not.
+        // Landing on the value from below fires; from above it does not, and leaving it upward does not.
         assert!(w.look(&json!(50), 7, t0 + s * 6).is_some());
         assert_eq!(w.look(&json!(55), 8, t0 + s * 7), None);
-        assert!(w.look(&json!(50.0), 9, t0 + s * 8).is_some());
-        assert_eq!(w.look(&json!(49), 10, t0 + s * 9), None);
+        assert_eq!(w.look(&json!(50.0), 9, t0 + s * 8), None);
+        assert!(w.look(&json!(49), 10, t0 + s * 9).is_some());
 
         let mut first = Watch::new("level", WatchOp::Crossed, json!(50), s, t0);
         assert_eq!(first.look(&json!(60), 1, t0), None);
@@ -645,6 +708,30 @@ mod tests {
             b.spent(1_000_000, t);
         }
         assert_eq!(b.free_at(t0 + Duration::from_secs(1)), None);
+    }
+
+    #[test]
+    fn the_budgets_status_counts_what_is_still_in_its_window() {
+        let t0 = Instant::now();
+        let mut b = Budget::new(Some(3), Some(1000));
+        b.delivered(t0);
+        b.spent(400, t0);
+        let just_inside = b.status(t0 + Duration::from_millis(59_999));
+        assert_eq!(
+            just_inside,
+            json!({"wakes_per_minute": 3, "wakes_used": 1, "tokens_per_hour": 1000, "tokens_used": 400})
+        );
+        // the wake leaves at one minute, the tokens at one hour, as `allows` has it
+        let minute = b.status(t0 + Duration::from_secs(60));
+        assert_eq!(
+            (&minute["wakes_used"], &minute["tokens_used"]),
+            (&json!(0), &json!(400))
+        );
+        assert_eq!(
+            b.status(t0 + Duration::from_millis(3_599_999))["tokens_used"],
+            400
+        );
+        assert_eq!(b.status(t0 + Duration::from_secs(3600))["tokens_used"], 0);
     }
 
     #[test]

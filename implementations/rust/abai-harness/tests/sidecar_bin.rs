@@ -160,7 +160,7 @@ fn the_program_starts_a_harness_that_answers_its_decision() {
         stderr.contains("detached: the program has gone"),
         "{stderr}"
     );
-    assert_eq!(f.audit(), ["knob step ok", "decision on_limit ok"]);
+    assert_eq!(f.audit(), ["knob step ok", "decision on_limit agent"]);
     // the model was told about the decision with its context
     let first = &f.provider.requests()[0].body;
     assert!(first.to_string().contains("asks the decision on_limit"));
@@ -336,6 +336,12 @@ fn a_harness_from_outside_attaches_is_listed_and_can_be_replaced() {
         "{}",
         text(&out.stderr)
     );
+    // once attached, the harness said to what and how
+    assert!(
+        text(&out.stderr).contains(&format!("attached to sideprog (pid {pid}) as k1")),
+        "{}",
+        text(&out.stderr)
+    );
 }
 
 #[test]
@@ -358,7 +364,7 @@ fn the_entry_hands_config_and_the_online_doctor_to_the_harness_binary() {
         .unwrap();
     let stdout = text(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{stdout}");
-    assert!(stdout.contains("fail model:"), "{stdout}");
+    assert!(stdout.contains("fail online:"), "{stdout}");
     assert!(stdout.contains("doctor: failed"), "{stdout}");
 }
 
@@ -496,6 +502,15 @@ fn the_agent_restarts_and_stops_the_program_it_was_launched_with() {
     // the launcher stopped the program: that is not the program's failure
     assert_eq!(out.status.code(), Some(0), "{stderr}");
     assert_eq!(f.audit(), ["lifecycle restart ok", "lifecycle stop ok"]);
+    // each line carries the pid the program gave in its hello: after a
+    // restart that is the second process, not the first and not this one
+    let second = lines[2].strip_prefix("started ").unwrap();
+    let pids: Vec<String> = std::fs::read_to_string(f.dir.join("audit.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap()["pid"].to_string())
+        .collect();
+    assert_eq!(pids, [second, second]);
     assert_eq!(f.provider.requests().len(), 5, "{stderr}");
 }
 
@@ -573,7 +588,65 @@ fn a_harness_told_to_end_stops_its_program_first() {
     }
     // the program's stop handler ran: it was not left to a broken pipe
     read_until(&out, "stopping\n");
-    assert!(child.wait().unwrap().success());
+    // a harness ended by a signal exits 128 plus its number
+    assert_eq!(child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
+    assert_eq!(f.audit(), ["lifecycle stop ok"]);
+}
+
+#[test]
+fn the_entrys_run_passes_its_options_to_the_harness_binary() {
+    let f = fixture(vec![]);
+    f.configure();
+    // the binary is the one that refuses these: they reached it
+    for (options, refusal) in [
+        (
+            &["--auto", "--deny-mutate"][..],
+            "--auto and --deny-mutate exclude each other",
+        ),
+        (&["--budget", "x"][..], "--budget needs a positive integer"),
+        (&["--wake", ","][..], "--wake needs one event name or more"),
+    ] {
+        let out = f
+            .command(&program())
+            .args(["abai", "run"])
+            .args(options)
+            .args(["--", "lines"])
+            .output()
+            .unwrap();
+        let stderr = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{options:?} {stderr}");
+        assert!(
+            stderr.contains(&format!("abai-harness: {refusal}")),
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn the_entrys_run_passes_a_signal_on_to_the_harness() {
+    let f = fixture(vec![say("It is ready.")]);
+    f.configure();
+    let mut child = f
+        .command(&program())
+        .args([
+            "abai", "run", "--budget", "5", "--wake", "nothing", "--", "loop",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let out = reading(child.stdout.take().unwrap());
+    read_until(&out, "started ");
+    read_until(&out, "\n");
+    // the signal goes to the entry's process only, by its handle
+    // SAFETY: `child` is this test's own child and has not been waited for.
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    // the harness behind the entry stopped the program, and said how it
+    // ended
+    read_until(&out, "stopping\n");
+    assert_eq!(child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
     assert_eq!(f.audit(), ["lifecycle stop ok"]);
 }
 
@@ -605,7 +678,7 @@ fn a_harness_told_to_end_does_not_wait_for_the_models_answer() {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
     read_until(&out, "stopping\n");
-    assert!(child.wait().unwrap().success());
+    assert_eq!(child.wait().unwrap().code(), Some(128 + libc::SIGTERM));
     assert!(
         told.elapsed() < Duration::from_secs(5),
         "{:?}",
@@ -745,6 +818,12 @@ impl McpClient {
     }
 
     fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params);
+        self.answer(id)
+    }
+
+    /// Send a request and return its id, without waiting for the answer.
+    fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         writeln!(
@@ -753,6 +832,11 @@ impl McpClient {
             json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
         )
         .unwrap();
+        id
+    }
+
+    /// The answer to the request `id`.
+    fn answer(&mut self, id: u64) -> Value {
         loop {
             let message = self
                 .from
@@ -868,6 +952,89 @@ fn an_mcp_server_attaches_again_when_the_program_comes_back() {
     assert!(cells.contains(r#""step":2"#), "{cells}");
     assert!(client.close().success());
     second.wait_attached(false);
+}
+
+/// The text of a tool's answer, which must not be an error.
+fn tool_text(answer: &Value) -> String {
+    let result = &answer["result"];
+    assert!(result.is_object() && result["isError"] != true, "{answer}");
+    result["content"][0]["text"].as_str().unwrap().to_string()
+}
+
+const GONE: &str = "the program has gone; abai_attach attaches again when it is back";
+
+#[test]
+fn an_mcp_agent_parked_in_abai_wait_is_woken_when_the_program_goes() {
+    let f = fixture(vec![]);
+    let mut first = Waiting::start(&f);
+    let mut command = f.command(Path::new(HARNESS));
+    command.args(["mcp", "sideprog"]).stderr(Stdio::null());
+    let mut client = McpClient::start(command);
+    first.wait_attached(true);
+    // nothing wakes the agent while the program is there
+    let (quiet, _) = client.tool("abai_wait", json!({"wait_s": 0.3}));
+    assert_eq!(quiet, "no wake in 0.3 s");
+
+    // the agent parks; the program ends, and the wait returns at once
+    let parked = client.send(
+        "tools/call",
+        json!({"name": "abai_wait", "arguments": {"wait_s": 30}}),
+    );
+    // requests are served in order: this answer means the wait is parked
+    let (status, _) = client.tool("abai_status", json!({}));
+    assert!(status.contains(r#""attached":true"#), "{status}");
+    drop(first.stdin);
+    assert!(first.child.wait().unwrap().success());
+    let ended = Instant::now();
+    let woken = tool_text(&client.answer(parked));
+    assert!(ended.elapsed() < Duration::from_secs(5));
+    assert!(woken.starts_with(GONE), "{woken}");
+
+    // one wake for one detach: a failed attach brings no other
+    let (nobody, failed) = client.tool("abai_attach", json!({}));
+    assert!(failed, "{nobody}");
+    let (quiet, _) = client.tool("abai_wait", json!({"wait_s": 0.3}));
+    assert_eq!(quiet, "no wake in 0.3 s");
+    assert!(client.close().success());
+}
+
+#[test]
+fn an_mcp_agent_not_parked_is_told_at_its_next_wait_each_time_the_program_goes() {
+    let f = fixture(vec![]);
+    let mut first = Waiting::start(&f);
+    let mut command = f.command(Path::new(HARNESS));
+    command.args(["mcp", "sideprog"]).stderr(Stdio::null());
+    let mut client = McpClient::start(command);
+    first.wait_attached(true);
+
+    let mut program = first;
+    for round in 0..2 {
+        // the program ends while nobody waits: the wake is held
+        drop(program.stdin);
+        assert!(program.child.wait().unwrap().success());
+        let started = Instant::now();
+        loop {
+            let (status, _) = client.tool("abai_status", json!({}));
+            if status.contains(r#""attached":false"#) {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(5), "{status}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let (woken, _) = client.tool("abai_wait", json!({"wait_s": 5}));
+        assert!(woken.starts_with(GONE), "round {round}: {woken}");
+        let (quiet, _) = client.tool("abai_wait", json!({"wait_s": 0.3}));
+        assert_eq!(quiet, "no wake in 0.3 s", "round {round}");
+
+        // the program comes back and is attached again
+        let mut again = Waiting::start(&f);
+        let (attached, failed) = client.tool("abai_attach", json!({}));
+        assert_eq!((attached.as_str(), failed), ("attached to sideprog", false));
+        again.wait_attached(true);
+        program = again;
+    }
+    assert!(client.close().success());
+    program.wait_attached(false);
 }
 
 #[test]

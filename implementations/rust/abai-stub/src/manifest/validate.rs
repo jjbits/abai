@@ -363,7 +363,28 @@ fn is_identifier(key: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn validate_schema(out: &mut Vec<String>, at_schema: &str, schema: &Schema) {
+/// Whether a field of a schema may be marked `picture`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pictures {
+    /// The top level of a result, a payload or a context.
+    Here,
+    /// Inside a field of one of those.
+    Nested,
+    /// Any other schema: what the agent gives, and a cell's shape.
+    NotHere,
+}
+
+impl Pictures {
+    /// The rule for what a field of this schema holds.
+    fn inside(self) -> Self {
+        match self {
+            Self::Here | Self::Nested => Self::Nested,
+            Self::NotHere => Self::NotHere,
+        }
+    }
+}
+
+fn validate_schema(out: &mut Vec<String>, at_schema: &str, schema: &Schema, pictures: Pictures) {
     let mut seen = HashSet::new();
     for (key, field) in &schema.0 {
         let at = format!("{at_schema}.{key}");
@@ -373,11 +394,11 @@ fn validate_schema(out: &mut Vec<String>, at_schema: &str, schema: &Schema) {
         if !seen.insert(key.as_str()) {
             add(out, &at, "duplicate field");
         }
-        validate_field(out, &at, field);
+        validate_field(out, &at, field, pictures);
     }
 }
 
-fn validate_field(out: &mut Vec<String>, at: &str, field: &Field) {
+fn validate_field(out: &mut Vec<String>, at: &str, field: &Field, pictures: Pictures) {
     if field.max == Some(0) {
         add(out, at, "max must be a positive integer");
     }
@@ -404,14 +425,29 @@ fn validate_field(out: &mut Vec<String>, at: &str, field: &Field) {
         if field.ty != ValueType::Object {
             add(out, at, "fields belong to object fields only");
         } else {
-            validate_schema(out, at, fields);
+            validate_schema(out, at, fields, pictures.inside());
         }
     }
     if let Some(items) = &field.items {
         if field.ty != ValueType::List {
             add(out, at, "items belong to list fields only");
         } else {
-            validate_field(out, &format!("{at}.item"), items);
+            validate_field(out, &format!("{at}.item"), items, pictures.inside());
+        }
+    }
+    // last, as the TypeScript validator has it: the two report in one order
+    if field.is_picture() {
+        match pictures {
+            Pictures::Here if field.ty != ValueType::String => {
+                add(out, at, "picture applies to string fields only");
+            }
+            Pictures::Here => {}
+            Pictures::Nested => add(out, at, "picture applies to top-level fields only"),
+            Pictures::NotHere => add(
+                out,
+                at,
+                "picture belongs to a result, a payload or a context only",
+            ),
         }
     }
 }
@@ -459,14 +495,22 @@ fn validate_cell(out: &mut Vec<String>, at: &str, cell: &CellDecl) {
         if cell.ty != ValueType::Object {
             add(out, at, "fields belong to object cells only");
         } else {
-            validate_schema(out, at, fields);
+            validate_schema(out, at, fields, Pictures::NotHere);
         }
     }
     if let Some(items) = &cell.items {
         if cell.ty != ValueType::List {
             add(out, at, "items belong to list cells only");
         } else {
-            validate_field(out, &format!("{at}.item"), items);
+            validate_field(out, &format!("{at}.item"), items, Pictures::NotHere);
+        }
+    }
+    if cell.is_picture() {
+        if cell.ty != ValueType::String {
+            add(out, at, "picture applies to string cells only");
+        }
+        if cell.access == Access::Readwrite {
+            add(out, at, "picture applies to read cells only");
         }
     }
     match cell.access {
@@ -523,7 +567,12 @@ fn validate_cell(out: &mut Vec<String>, at: &str, cell: &CellDecl) {
 }
 
 fn validate_event(out: &mut Vec<String>, at: &str, event: &EventDecl) {
-    validate_schema(out, &format!("{at}.payload"), &event.payload);
+    validate_schema(
+        out,
+        &format!("{at}.payload"),
+        &event.payload,
+        Pictures::Here,
+    );
     if let Some(wakes) = &event.wakes
         && is_blank(wakes)
     {
@@ -540,8 +589,8 @@ fn validate_event(out: &mut Vec<String>, at: &str, event: &EventDecl) {
 }
 
 fn validate_capability(out: &mut Vec<String>, at: &str, cap: &CapabilityDecl) {
-    validate_schema(out, &format!("{at}.params"), &cap.params);
-    validate_schema(out, &format!("{at}.result"), &cap.result);
+    validate_schema(out, &format!("{at}.params"), &cap.params, Pictures::NotHere);
+    validate_schema(out, &format!("{at}.result"), &cap.result, Pictures::Here);
     if let Some(timeout) = &cap.timeout
         && !is_duration(timeout)
     {
@@ -577,7 +626,12 @@ fn validate_capability(out: &mut Vec<String>, at: &str, cap: &CapabilityDecl) {
 }
 
 fn validate_decision(out: &mut Vec<String>, at: &str, decision: &DecisionDecl) {
-    validate_schema(out, &format!("{at}.context"), &decision.context);
+    validate_schema(
+        out,
+        &format!("{at}.context"),
+        &decision.context,
+        Pictures::Here,
+    );
     if decision.options.is_some() == decision.answer.is_some() {
         add(out, at, "declare either options or answer");
     }
@@ -598,7 +652,7 @@ fn validate_decision(out: &mut Vec<String>, at: &str, decision: &DecisionDecl) {
         }
     }
     if let Some(answer) = &decision.answer {
-        validate_schema(out, &format!("{at}.answer"), answer);
+        validate_schema(out, &format!("{at}.answer"), answer, Pictures::NotHere);
         let ok = decision.default.as_str() == Some("abort")
             || decision.default.as_object().is_some_and(|object| {
                 object.iter().all(|(key, value)| {
@@ -954,6 +1008,195 @@ mod tests {
                 format!("{at}.m.item: enum fields need a non-empty list of string values"),
                 format!("{at}.job_id: duplicate field"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_picture_is_a_top_level_string_the_program_gives() {
+        let marked = || -> Schema {
+            serde_json::from_value(json!({"shot": {"type": "string", "max": 512, "picture": true}}))
+                .unwrap()
+        };
+        // the three places a program gives a value in, and a read cell
+        let mut m = sample();
+        m.capabilities[0].result = marked();
+        m.events[0].payload = marked();
+        m.decisions[0].context = marked();
+        m.cells.push(
+            serde_json::from_value(json!({
+                "name": "frame", "type": "string", "access": "read", "doc": "The last frame.",
+                "max": 512, "nullable": true, "picture": true
+            }))
+            .unwrap(),
+        );
+        assert_eq!(validate(&m), Vec::<String>::new());
+        // the mark survives the manifest's JSON
+        let again: Manifest = serde_json::from_str(&m.to_json()).unwrap();
+        assert_eq!(again, m);
+        assert!(
+            again.capabilities[0]
+                .result
+                .get("shot")
+                .unwrap()
+                .is_picture()
+        );
+        assert!(again.cells.last().unwrap().is_picture());
+        // `picture: false` marks nothing and is refused nowhere
+        let mut m = sample();
+        m.capabilities[0].params =
+            serde_json::from_value(json!({"n": {"type": "int", "picture": false}})).unwrap();
+        m.capabilities[0].example = None;
+        assert_eq!(validate(&m), Vec::<String>::new());
+
+        // what the agent gives is not a picture
+        let mut m = sample();
+        m.capabilities[0].params = marked();
+        m.capabilities[0].example = None;
+        m.decisions[0].options = None;
+        m.decisions[0].answer = Some(marked());
+        m.decisions[0].default = json!("abort");
+        let name = m.decisions[0].name.clone();
+        assert_eq!(
+            validate(&m),
+            vec![
+                "capabilities.job.retry.params.shot: picture belongs to a result, a payload or a context only".to_string(),
+                format!("decisions.{name}.answer.shot: picture belongs to a result, a payload or a context only"),
+            ]
+        );
+
+        // a string, at the top level
+        let mut m = sample();
+        m.capabilities[0].result = serde_json::from_value(json!({
+            "n": {"type": "int", "picture": true},
+            "o": {"type": "object", "fields": {"shot": {"type": "string", "picture": true}}},
+            "l": {"type": "list", "items": {"type": "string", "picture": true}}
+        }))
+        .unwrap();
+        let at = "capabilities.job.retry.result";
+        assert_eq!(
+            validate(&m),
+            vec![
+                format!("{at}.n: picture applies to string fields only"),
+                format!("{at}.o.shot: picture applies to top-level fields only"),
+                format!("{at}.l.item: picture applies to top-level fields only"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_picture_cell_is_a_read_string() {
+        let cell = |extra: Value| -> CellDecl {
+            let mut cell = json!({"name": "frame", "type": "string", "access": "read", "doc": "d"});
+            cell.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(cell).unwrap()
+        };
+        let found = |extra: Value| {
+            let mut m = sample();
+            m.cells = vec![cell(extra)];
+            validate(&m)
+        };
+        assert_eq!(found(json!({"picture": true})), Vec::<String>::new());
+        assert_eq!(
+            found(json!({"type": "int", "picture": true})),
+            vec!["cells.frame: picture applies to string cells only"]
+        );
+        assert_eq!(
+            found(json!({"access": "readwrite", "default": "", "picture": true})),
+            vec!["cells.frame: picture applies to read cells only"]
+        );
+        // after the cell's other rules, as the TypeScript validator has it
+        assert_eq!(
+            found(json!({"type": "enum", "picture": true})),
+            vec![
+                "cells.frame: enum cells need a non-empty list of string values",
+                "cells.frame: picture applies to string cells only",
+            ]
+        );
+        // a cell's own shape holds no picture
+        let not_here = "picture belongs to a result, a payload or a context only";
+        assert_eq!(
+            found(
+                json!({"type": "object", "fields": {"last": {"type": "string", "picture": true}}})
+            ),
+            vec![format!("cells.frame.last: {not_here}")]
+        );
+        assert_eq!(
+            found(json!({"type": "list", "items": {"type": "string", "picture": true}})),
+            vec![format!("cells.frame.item: {not_here}")]
+        );
+        // `picture: false` marks nothing, wherever it is written
+        assert_eq!(
+            found(json!({"type": "int", "access": "readwrite", "default": 1, "picture": false})),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            found(json!({"type": "object", "fields": {
+                "o": {"type": "object", "picture": false, "fields": {"s": {"type": "string", "picture": false}}}
+            }})),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn a_field_reports_its_picture_last() {
+        let mut m = sample();
+        m.capabilities[0].result = serde_json::from_value(json!({
+            "n": {"type": "int", "max": 8, "picture": true},
+            "o": {"type": "object", "picture": true, "fields": {"s": {"type": "string", "picture": true}}}
+        }))
+        .unwrap();
+        let at = "capabilities.job.retry.result";
+        assert_eq!(
+            validate(&m),
+            vec![
+                format!("{at}.n: max applies to sized types only"),
+                format!("{at}.n: picture applies to string fields only"),
+                format!("{at}.o.s: picture applies to top-level fields only"),
+                format!("{at}.o: picture applies to string fields only"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_mark_alone_is_written_and_read_back() {
+        use crate::declare::{Capability, Cell};
+        // a field whose only extra is the mark keeps its object form
+        let field = Field::string().picture();
+        assert_eq!(
+            serde_json::to_value(&field).unwrap(),
+            json!({"type": "string", "picture": true})
+        );
+        assert_eq!(
+            serde_json::from_value::<Field>(json!({"type": "string", "picture": true})).unwrap(),
+            field
+        );
+        assert_eq!(
+            serde_json::to_value(Field::string()).unwrap(),
+            json!("string")
+        );
+
+        // the builders set it, and the YAML carries it
+        let cell = Cell::string("frame.last", "The last frame.").picture();
+        assert!(cell.decl.is_picture());
+        let capability = Capability::new("capture", "Capture the window.")
+            .result(Schema::new().field("shot", Field::string().max(512).picture()));
+        assert!(capability.decl.result.get("shot").unwrap().is_picture());
+        let mut m = sample();
+        m.cells.push(cell.decl);
+        m.capabilities.push(capability.decl);
+        assert_eq!(validate(&m), Vec::<String>::new());
+        let yaml = crate::manifest::yaml::render_yaml(&m);
+        assert!(
+            yaml.contains("    access: read\n    doc: The last frame.\n    picture: true\n"),
+            "{yaml}"
+        );
+        assert!(
+            yaml.contains(
+                "      shot:\n        type: string\n        max: 512\n        picture: true\n"
+            ),
+            "{yaml}"
         );
     }
 

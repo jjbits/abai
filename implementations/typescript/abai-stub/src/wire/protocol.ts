@@ -111,6 +111,8 @@ export interface HookMessage {
 	hook: string;
 	timeoutMs: number;
 	payload: unknown;
+	/** The decision's content slot (`turns/<hook>`, section 8), when the program has one. */
+	content?: string;
 }
 
 export interface HookTimeoutMessage {

@@ -260,6 +260,37 @@ never runnable. On a capability or a decision it is
 knob, `.confirm()`. Every act is written to the audit log with the
 agent's reason.
 
+Pictures. The agent's model can see a picture the program makes. Write
+the picture to a file, and give its absolute path in a string marked
+with `.picture()`: a field of a capability's result, a field of an
+event's payload, a field of a decision's context
+(`Field::string().max(512).picture()`), or a `read` string cell
+(`Cell::string(name, doc).max(512).picture()`). The harness reads the
+file and shows it with the value: with the result of the agent's
+`abai_call`, when the agent reads the cell by name, when the event
+wakes it, with the decision's question. The mark is refused anywhere
+else: on a knob, in `params`, in an answer, inside an object or a list.
+
+```rust
+Capability::new("capture", "Capture the window as it is now.")
+    .result(Schema::new().field("shot", Field::string().max(512).picture()))
+    .handler(move |_| Ok(json!({ "shot": renderer.capture_to_file()? })))
+```
+
+- The path is absolute and fits the string's `max` (the default, 256
+  bytes, is short for a path).
+- The file is PNG, JPEG, GIF or WebP, at most 3,750,000 bytes and 8000
+  pixels on a side.
+- Write the file whole, under another name, then rename it. Keep it
+  while the agent may read it.
+- An empty string means no picture. A picture that cannot be shown is
+  not an error: the agent reads why and keeps the path.
+- The agent sees four pictures at once at most, and older ones leave
+  its view. Say in the `doc` what the picture shows, so the agent knows
+  when to ask for it again.
+- Mark only a path the program chose. A capability that returns a path
+  it was given hands the agent any picture file on the machine.
+
 Cost: detached, every operation above is a load or a store. Keep your own
 handlers cheap too. The agent's model calls never run on the program's
 thread in thread and sidecar modes; in turns mode they run only inside
@@ -300,9 +331,10 @@ The verbs the entry serves:
 ```
 <prog> abai                  open a session (needs a configured model)
 <prog> abai install          run the install touchpoint
-<prog> abai run -- ARGS      sidecar launch: the harness starts "<prog> ARGS" as its child
+<prog> abai run [OPTIONS] -- ARGS  sidecar launch: the harness starts "<prog> ARGS" as its child
+                             (OPTIONS: --auto, --deny-mutate, --budget N, --wake EVENT,...)
 <prog> abai config ...       machine-level model and network settings (~/.abai)
-<prog> abai doctor           offline: manifest, entry, content, modes; online: the model
+<prog> abai doctor           offline: manifest, entry, content, modes, endpoint; online: the model (online, reachable)
 <prog> abai manifest         print the effective manifest
 <prog> abai mcp              serve the agent's tools to an MCP client over stdio
 <prog> abai update [--check]   look for a newer release now and install it

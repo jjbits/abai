@@ -184,6 +184,9 @@ pub struct Field {
     /// The value may be null.
     pub nullable: Option<bool>,
     pub doc: Option<String>,
+    /// A `string` field: the value is the absolute path of a picture
+    /// file, which a harness may show the agent (section 5).
+    pub picture: Option<bool>,
 }
 
 impl Field {
@@ -197,6 +200,7 @@ impl Field {
             items: None,
             nullable: None,
             doc: None,
+            picture: None,
         }
     }
 
@@ -255,6 +259,21 @@ impl Field {
         self
     }
 
+    /// Mark a `string` field as the absolute path of a picture file. A
+    /// harness that shows pictures gives the agent the picture with the
+    /// value; another gives the path alone. Allowed on a top-level field
+    /// of a capability's result, an event's payload and a decision's
+    /// context.
+    pub fn picture(mut self) -> Self {
+        self.picture = Some(true);
+        self
+    }
+
+    /// Whether the field is marked as a picture's path.
+    pub fn is_picture(&self) -> bool {
+        self.picture == Some(true)
+    }
+
     /// Bytes the field counts toward an event slot: scalars 8, sized fields their `max`.
     pub fn slot_bytes(&self) -> u32 {
         match self.ty {
@@ -271,6 +290,7 @@ impl Field {
             && self.items.is_none()
             && self.nullable.is_none()
             && self.doc.is_none()
+            && self.picture.is_none()
     }
 }
 
@@ -298,6 +318,8 @@ struct FieldObject {
     nullable: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     doc: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    picture: Option<bool>,
 }
 
 impl From<FieldRepr> for Field {
@@ -312,6 +334,7 @@ impl From<FieldRepr> for Field {
                 items: o.items,
                 nullable: o.nullable,
                 doc: o.doc,
+                picture: o.picture,
             },
         }
     }
@@ -330,6 +353,7 @@ impl From<Field> for FieldRepr {
             items: field.items,
             nullable: field.nullable,
             doc: field.doc,
+            picture: field.picture,
         })
     }
 }
@@ -443,6 +467,10 @@ pub struct CellDecl {
     pub items: Option<Box<Field>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nullable: Option<bool>,
+    /// A `read` `string` cell: the value is the absolute path of a
+    /// picture file, which a harness may show the agent (section 5.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<bool>,
 }
 
 impl CellDecl {
@@ -456,7 +484,13 @@ impl CellDecl {
             items: self.items.clone(),
             nullable: self.nullable,
             doc: None,
+            picture: self.picture,
         }
+    }
+
+    /// Whether the cell is marked as a picture's path.
+    pub fn is_picture(&self) -> bool {
+        self.picture == Some(true)
     }
 
     /// Whether the agent may write the cell.

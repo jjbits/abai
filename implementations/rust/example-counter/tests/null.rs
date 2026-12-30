@@ -52,10 +52,13 @@ fn the_exercise_run_reports_every_channel_in_each_mode() {
         // the acts are on the record the manifest names
         let audit =
             std::fs::read_to_string(home.join(".abai/audit/example-counter.jsonl")).unwrap();
-        assert!(
-            audit.contains(r#""act":"call","name":"reset","outcome":"ok""#),
-            "{audit}"
-        );
+        let reset = audit
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .any(|line| {
+                line["act"] == "capability" && line["name"] == "reset" && line["outcome"] == "ok"
+            });
+        assert!(reset, "{audit}");
         std::fs::remove_dir_all(&home).unwrap();
     }
 }
@@ -96,5 +99,18 @@ fn a_verb_that_needs_the_real_harness_is_refused_under_the_null_one() {
             "{verb:?}: {stderr}"
         );
     }
+    std::fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn mcp_is_refused_when_the_harness_is_off() {
+    let home = temp_home("off");
+    let output = run(&home, "off", "turns", &["abai", "mcp"]);
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("no harness attached (ABAI_HARNESS=off)"),
+        "{stderr}"
+    );
     std::fs::remove_dir_all(&home).unwrap();
 }

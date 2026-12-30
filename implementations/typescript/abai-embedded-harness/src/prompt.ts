@@ -16,6 +16,8 @@ export type HarnessForm = "session" | "mcp";
 
 export interface ComposeInput {
 	identity: string;
+	/** The `use` content slot (section 8): the abaigrammer's text for sessions and live operation. */
+	use?: string | undefined;
 	manifest: Manifest;
 	/** The mode this run selected (turns, thread or sidecar); not always the manifest's first. */
 	mode: string;
@@ -177,6 +179,9 @@ export function composeSystemPrompt(input: ComposeInput): string {
 		"abai_lifecycle asks the program's status, and where this harness launched the program it can pause, resume, stop or restart it; stop and restart ask the person first. The program's own output and its exit arrive as abai.io.stdout, abai.io.stderr and abai.lifecycle.exited.",
 		"",
 	);
+	// the abaigrammer's own guidance for sessions and live operation (section 8), before the harness's rules
+	const use = input.use?.trim() ?? "";
+	if (use !== "") lines.push("# Use", "", use, "");
 	lines.push(
 		"# Rules",
 		"",

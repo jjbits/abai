@@ -58,6 +58,18 @@ const WRITE_WAIT: Duration = Duration::from_secs(1);
 /// A harness that joins a network with an invite may take a minute over
 /// it; one that has ended is noticed at once, whatever this says.
 const ATTACH_WAIT: Duration = Duration::from_secs(75);
+/// The variable that sets that wait, in milliseconds, as in the
+/// TypeScript stub. A value that is not a whole number above zero is
+/// not used.
+const ENV_ATTACH_WAIT_MS: &str = "ABAI_ATTACH_WAIT_MS";
+
+/// How long an attach waits for the harness it started.
+fn attach_wait(env: EnvFn) -> Duration {
+    env(ENV_ATTACH_WAIT_MS)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|ms| *ms > 0)
+        .map_or(ATTACH_WAIT, Duration::from_millis)
+}
 /// How often a program thread waiting at a touchpoint looks for work
 /// queued for a safepoint.
 const TOUCH_POLL: Duration = Duration::from_millis(2);
@@ -1036,7 +1048,8 @@ impl Endpoint {
             let _ = old.try_wait();
         }
         link.left = None;
-        let deadline = Instant::now() + ATTACH_WAIT;
+        let wait = attach_wait(env);
+        let deadline = Instant::now() + wait;
         let mut exited_at = None;
         loop {
             if link.attached {
@@ -1070,8 +1083,8 @@ impl Endpoint {
                     let _ = child.wait();
                 }
                 return Err(format!(
-                    "the harness did not attach in {} s",
-                    ATTACH_WAIT.as_secs()
+                    "the harness did not attach in {} ms",
+                    wait.as_millis()
                 ));
             }
             link = self
@@ -1170,9 +1183,171 @@ pub(crate) fn run_binary(
     }
 }
 
+/// The pid of the harness binary a `run` started, while it runs; 0
+/// otherwise.
+static LAUNCHER: AtomicI32 = AtomicI32::new(0);
+/// A signal that came after the handlers were in and before the
+/// launcher's pid was known: passed on as soon as it is.
+static EARLY: AtomicI32 = AtomicI32::new(0);
+
+extern "C" fn pass_on(signal: libc::c_int) {
+    let mut pid = LAUNCHER.load(Ordering::SeqCst);
+    let mut signal = signal;
+    if pid == 0 {
+        EARLY.store(signal, Ordering::SeqCst);
+        // the pid may have been stored, and EARLY read, on another
+        // thread meanwhile: whoever takes the kept signal sends it, once
+        pid = LAUNCHER.load(Ordering::SeqCst);
+        if pid <= 0 {
+            return;
+        }
+        signal = EARLY.swap(0, Ordering::SeqCst);
+        if signal == 0 {
+            return;
+        }
+    }
+    if pid > 0 {
+        // errno is the interrupted thread's: kept, so a failed kill does
+        // not change the error that thread was about to read
+        let errno = std::io::Error::last_os_error().raw_os_error();
+        // SAFETY: kill may be called in a signal handler.
+        unsafe {
+            libc::kill(pid, signal);
+        }
+        if let Some(errno) = errno {
+            set_errno(errno);
+        }
+    }
+}
+
+fn set_errno(errno: i32) {
+    // SAFETY: the errno location is this thread's own.
+    unsafe {
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd"))]
+        {
+            *libc::__error() = errno;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = errno;
+        }
+        // on any other system errno is left as kill set it
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "linux"
+        )))]
+        {
+            let _ = errno;
+        }
+    }
+}
+
+/// `run`: the harness binary as this process's child, which launches the
+/// program. The signals that end a process are passed on to it while it
+/// runs, so whoever ends this process ends the launcher, and the launcher
+/// stops the program. Returns its exit code.
+pub(crate) fn run_launcher(
+    manifest: &Manifest,
+    root: Option<&Path>,
+    env: EnvFn,
+    args: &[String],
+) -> Result<i32, String> {
+    let bin = find_harness(manifest, root, env)?;
+    // the handlers go in before the launcher starts: a signal that
+    // comes between its start and then would end this process alone and
+    // leave the launcher running. Until its pid is known the signal is
+    // kept, and passed on once it is.
+    EARLY.store(0, Ordering::SeqCst);
+    let signals = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP];
+    // SAFETY: a zeroed sigaction is a valid one with no handler.
+    let mut before: [libc::sigaction; 3] = unsafe { std::mem::zeroed() };
+    for (signal, before) in signals.iter().zip(before.iter_mut()) {
+        // SAFETY: as above; the handler only touches atomics and calls
+        // kill, and the old action is kept to be put back.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = pass_on as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(*signal, &action, before);
+        }
+    }
+    let restore = |before: &[libc::sigaction; 3]| {
+        for (signal, before) in signals.iter().zip(before.iter()) {
+            // SAFETY: the action put back is the one sigaction gave above.
+            unsafe {
+                libc::sigaction(*signal, before, std::ptr::null_mut());
+            }
+        }
+    };
+    let mut child = match Command::new(&bin).args(args).spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            restore(&before);
+            return Err(format!("{} could not be started: {error}", bin.display()));
+        }
+    };
+    let pid = i32::try_from(child.id()).unwrap_or(-1);
+    LAUNCHER.store(pid, Ordering::SeqCst);
+    let early = EARLY.swap(0, Ordering::SeqCst);
+    if early != 0 && pid > 0 {
+        // SAFETY: the pid is this process's own child, not yet reaped.
+        unsafe {
+            libc::kill(pid, early);
+        }
+    }
+    // wait for the end without reaping: the pid is still the child's
+    // while the handler may use it, and is forgotten before it is freed.
+    // A handler on another thread that read the pid just before that
+    // can still send to it after the reap: a window of a few
+    // instructions, which only blocking the signals on every thread
+    // would close.
+    if pid > 0 {
+        // SAFETY: waitid writes only into the siginfo it is given.
+        unsafe {
+            let mut info: libc::siginfo_t = std::mem::zeroed();
+            while libc::waitid(
+                libc::P_PID,
+                pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOWAIT,
+            ) != 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+            }
+        }
+    }
+    // -1: a signal from here on is neither passed on nor kept
+    LAUNCHER.store(-1, Ordering::SeqCst);
+    let waited = child.wait();
+    restore(&before);
+    LAUNCHER.store(0, Ordering::SeqCst);
+    let status = waited.map_err(|error| format!("{} was lost: {error}", bin.display()))?;
+    Ok(status.code().unwrap_or(1))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_attach_wait_is_75_s_unless_the_variable_sets_it() {
+        let with = |value: Option<&'static str>| {
+            attach_wait(&move |name| {
+                (name == ENV_ATTACH_WAIT_MS)
+                    .then_some(value)
+                    .flatten()
+                    .map(String::from)
+            })
+        };
+        assert_eq!(with(None), Duration::from_secs(75));
+        assert_eq!(with(Some(" 1500 ")), Duration::from_millis(1500));
+        for unusable in ["0", "-5", "soon", "", "1.5"] {
+            assert_eq!(with(Some(unusable)), Duration::from_secs(75), "{unusable}");
+        }
+    }
 
     #[test]
     fn a_touchpoint_and_its_outcome_cross_as_lines() {

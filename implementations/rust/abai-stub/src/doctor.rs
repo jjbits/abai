@@ -173,6 +173,7 @@ pub fn run_doctor(app: &Abaigram, options: &DoctorOptions) -> DoctorReport {
     });
 
     checks.push(check_modes(&manifest.modes, options.env));
+    checks.extend(check_endpoint(app));
     checks.push(check_audit(manifest, options));
 
     if !options.online {
@@ -256,6 +257,26 @@ fn check_identity(root: &Path, manifest: &Manifest) -> DoctorCheck {
             format!("{shown} could not be read: {error}"),
         ),
     }
+}
+
+/// Under sidecar mode the endpoint has listened since startup: where it
+/// listens, or why it does not. No line in the other modes.
+fn check_endpoint(app: &Abaigram) -> Option<DoctorCheck> {
+    #[cfg(unix)]
+    if let Some(socket) = app.sidecar_socket() {
+        return Some(check(
+            "endpoint",
+            CheckStatus::Ok,
+            format!("listening at {}", socket.display()),
+        ));
+    }
+    app.sidecar_error().map(|reason| {
+        check(
+            "endpoint",
+            CheckStatus::Fail,
+            format!("the endpoint could not listen: {reason}"),
+        )
+    })
 }
 
 fn check_modes(modes: &[Mode], env: EnvFn) -> DoctorCheck {
@@ -434,6 +455,38 @@ pub(crate) mod tests {
     fn status_of(report: &DoctorReport, name: &str) -> (CheckStatus, String) {
         let c = report.checks.iter().find(|c| c.name == name).unwrap();
         (c.status, c.detail.clone())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn under_sidecar_mode_doctor_says_where_the_endpoint_listens_or_why_not() {
+        // short: a socket's path has a small limit
+        let dir = std::env::temp_dir().join(format!("abai-ep-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let home = dir.to_string_lossy().to_string();
+        let pairs = [("ABAI_MODE", "sidecar"), ("ABAI_HOME", home.as_str())];
+        let app = app_with(&pairs);
+        let report = run(&app, None, &dir, &pairs);
+        let socket = app.sidecar_socket().unwrap().display().to_string();
+        assert_eq!(
+            status_of(&report, "endpoint"),
+            (CheckStatus::Ok, format!("listening at {socket}"))
+        );
+        drop(app);
+
+        // with no run directory the endpoint could not listen
+        let pairs = [("ABAI_MODE", "sidecar")];
+        let report = run(&app_with(&pairs), None, &dir, &pairs);
+        assert_eq!(
+            status_of(&report, "endpoint"),
+            (
+                CheckStatus::Fail,
+                "the endpoint could not listen: neither ABAI_HOME nor HOME is set, so there is no run directory"
+                    .to_string()
+            )
+        );
+        assert!(!report.ok);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

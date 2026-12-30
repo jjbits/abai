@@ -545,9 +545,9 @@ impl Abaigram {
         }
     }
 
-    /// `run`: sidecar launch. The harness binary starts this program
-    /// again, with `args`, as its supervised child.
-    pub(crate) fn run_launch(&self, args: &[String]) -> Result<i32, String> {
+    /// `run`: sidecar launch. The harness binary, given `options`, starts
+    /// this program again, with `args`, as its supervised child.
+    pub(crate) fn run_launch(&self, options: &[String], args: &[String]) -> Result<i32, String> {
         let core = &self.inner.core;
         if !core.manifest.modes.contains(&Mode::Sidecar) {
             return Err(
@@ -560,23 +560,21 @@ impl Abaigram {
             let program = crate::link::own_exe()
                 .map(Path::to_path_buf)
                 .ok_or("this program's own path is not known")?;
-            let mut all = vec![
-                "run".to_string(),
-                "--".to_string(),
-                program.display().to_string(),
-            ];
+            let mut all = vec!["run".to_string()];
+            all.extend_from_slice(options);
+            all.push("--".to_string());
+            all.push(program.display().to_string());
             all.extend_from_slice(args);
-            crate::sidecar::run_binary(
+            crate::sidecar::run_launcher(
                 &core.manifest,
                 core.root(),
                 &|name| self.inner.kept_env(name),
                 &all,
-                None,
             )
         }
         #[cfg(not(unix))]
         {
-            let _ = args;
+            let _ = (options, args);
             Err("sidecar mode needs a Unix system in this build".to_string())
         }
     }
@@ -752,28 +750,65 @@ impl Abaigram {
                 Ok(bin) => bin,
                 Err(reason) => return Some(failed(reason)),
             };
-            let mut args = vec!["doctor", "--program", core.manifest.name.as_str()];
+            let mut args: Vec<std::ffi::OsString> = vec![
+                "doctor".into(),
+                "--program".into(),
+                core.manifest.name.clone().into(),
+            ];
             match core
                 .manifest
                 .network
                 .as_ref()
                 .map(|n| n.required == Some(true))
             {
-                Some(true) => args.push("--network-required"),
-                Some(false) => args.push("--network-declared"),
+                Some(true) => args.push("--network-required".into()),
+                Some(false) => args.push("--network-declared".into()),
                 None => {}
             }
-            args.push("--json");
-            let ran = std::process::Command::new(&bin)
-                .args(args)
-                .stderr(std::process::Stdio::inherit())
-                .output();
-            Some(match ran {
-                Ok(output) => serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
-                    failed(format!("{} doctor --json gave no checks", bin.display()))
-                }),
-                Err(error) => failed(format!("{} could not be started: {error}", bin.display())),
-            })
+            // a program that declares `update` hands over its manifest, on
+            // standard input, and where it runs from when that is known,
+            // so the binary can say how updating stands
+            let mut with_update = args.clone();
+            with_update.push("--update".into());
+            if let Some(exe) = crate::link::own_exe() {
+                with_update.push("--update-exe".into());
+                with_update.push(exe.into());
+            }
+            with_update.push("--json".into());
+            args.push("--json".into());
+            let run = |args: &[std::ffi::OsString], manifest: Option<String>| {
+                std::process::Command::new(&bin)
+                    .args(args)
+                    .stdin(if manifest.is_some() {
+                        std::process::Stdio::piped()
+                    } else {
+                        std::process::Stdio::null()
+                    })
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::inherit())
+                    .spawn()
+                    .and_then(|mut child| {
+                        if let (Some(mut stdin), Some(manifest)) = (child.stdin.take(), manifest) {
+                            use std::io::Write;
+                            // a binary that does not read it still answers
+                            let _ = stdin.write_all(manifest.as_bytes());
+                        }
+                        child.wait_with_output()
+                    })
+                    .map_err(|error| format!("{} could not be started: {error}", bin.display()))
+                    .and_then(|output| {
+                        serde_json::from_slice::<Vec<DoctorCheck>>(&output.stdout)
+                            .map_err(|_| format!("{} doctor --json gave no checks", bin.display()))
+                    })
+            };
+            let checks = if core.manifest.update.is_some() {
+                // a binary from before `--update` refuses it: asked again
+                // without, it still gives the checks it knows
+                run(&with_update, Some(core.manifest.to_json())).or_else(|_| run(&args, None))
+            } else {
+                run(&args, None)
+            };
+            Some(checks.unwrap_or_else(failed))
         }
         #[cfg(not(unix))]
         Some(failed(

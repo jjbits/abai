@@ -17,7 +17,7 @@ import {
 	type MessageRecord,
 	summarizeAnswer,
 } from "./audit.ts";
-import { validateKnobValue } from "./cells/fit.ts";
+import { fitValue, validateKnobValue } from "./cells/fit.ts";
 import { expandHome } from "./env.ts";
 import {
 	type CapabilityDecl,
@@ -41,6 +41,8 @@ export interface DecisionRequest {
 	context: Record<string, unknown>;
 	/** Epoch milliseconds by which an answer must arrive. */
 	deadline: number;
+	/** The content slot for this decision (`turns/<name>`, section 8), when the program has one. */
+	content: string | undefined;
 }
 
 export interface TurnRequest {
@@ -414,14 +416,15 @@ export class DirectBinding implements HarnessBinding, AttachedHarness {
 				if (settled) return;
 				settled = true;
 				clearTimeout(timer);
-				this.app.cell(name).set(value);
-				const landed = this.app.cell(name).get();
+				// the handler gets the value as it would land; the cell takes it only when the handler accepts it
 				try {
-					handler(landed);
-					done(record("ok", landed));
+					handler(fitValue(value, decl));
 				} catch (error) {
-					done(record("error", landed, errorMessage(error), "error"));
+					done(record("error", undefined, errorMessage(error), "error"));
+					return;
 				}
+				this.app.cell(name).set(value);
+				done(record("ok", this.app.cell(name).get()));
 			};
 			const timer = setTimeout(() => {
 				if (settled) return;
@@ -790,7 +793,14 @@ export class DirectBinding implements HarnessBinding, AttachedHarness {
 			return Promise.reject(new Error("forbidden"));
 		}
 		const id = `d${this.nextId++}`;
-		const request: DecisionRequest = { id, name: decision.name, decision, context, deadline };
+		const request: DecisionRequest = {
+			id,
+			name: decision.name,
+			decision,
+			context,
+			deadline,
+			content: this.turnContent(decision.name),
+		};
 		return new Promise<unknown>((resolve, reject) => {
 			// this timer bounds the program's own wait: it keeps the process alive until the answer or the default
 			const timer = setTimeout(
@@ -803,9 +813,18 @@ export class DirectBinding implements HarnessBinding, AttachedHarness {
 		});
 	}
 
+	/** A touchpoint's content, or none when its file cannot be read: a hint that is missing must not settle the touchpoint. */
+	private turnContent(name: string): string | undefined {
+		try {
+			return this.app.content.turn(name);
+		} catch {
+			return undefined;
+		}
+	}
+
 	turn(turn: TurnDecl, deadline: number): Promise<void> {
 		const id = `t${this.nextId++}`;
-		const request: TurnRequest = { id, name: turn.name, turn, deadline, content: this.app.content.turn(turn.name) };
+		const request: TurnRequest = { id, name: turn.name, turn, deadline, content: this.turnContent(turn.name) };
 		return new Promise<void>((resolve, reject) => {
 			const timer = setTimeout(
 				() => this.settleTurn(id, "default", "timeout"),

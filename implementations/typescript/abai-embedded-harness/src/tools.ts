@@ -64,6 +64,25 @@ async function consentFor(harness: Harness, front: ToolFront, title: string, mes
 const BOTH: readonly ToolForm[] = ["session", "mcp"];
 const MCP_ONLY: readonly ToolForm[] = ["mcp"];
 
+/**
+ * A knob's value as its declared type, when the agent wrote it as text. A knob may be of any type, so the
+ * tool's schema cannot say which, and a model then often writes `"7"` for 7. Text that reads as the declared
+ * `int`, `float` or `bool` becomes that; anything else is passed on as it is, for the program to refuse.
+ */
+export function asDeclared(type: string | undefined, value: unknown): unknown {
+	if (typeof value !== "string") return value;
+	if (type === "int" && /^-?[0-9]+$/.test(value)) {
+		const whole = Number(value);
+		return Number.isSafeInteger(whole) ? whole : value;
+	}
+	if (type === "float" && /^-?([0-9]+\.?[0-9]*|\.[0-9]+)([eE][-+]?[0-9]+)?$/.test(value)) {
+		const number = Number(value);
+		return Number.isFinite(number) ? number : value;
+	}
+	if (type === "bool" && (value === "true" || value === "false")) return value === "true";
+	return value;
+}
+
 export const HARNESS_TOOLS: readonly HarnessToolSpec[] = [
 	spec({
 		name: "abai_status",
@@ -118,8 +137,9 @@ export const HARNESS_TOOLS: readonly HarnessToolSpec[] = [
 			reason: Type.String({ minLength: 1, description: "Why you write it (audited)" }),
 		}),
 		forms: BOTH,
-		run: async (harness, { cell, value, reason }, front) => {
+		run: async (harness, { cell, value: given, reason }, front) => {
 			const knob = harness.knob(cell);
+			const value = asDeclared(knob?.type, given);
 			const consent =
 				knob?.policy === "confirm"
 					? await consentFor(

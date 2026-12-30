@@ -60,6 +60,8 @@ pub(crate) struct Remote {
     pub(crate) root: Option<PathBuf>,
     /// The control connection has ended: the program has gone.
     gone: Arc<AtomicBool>,
+    /// The program's process id, as its hello said.
+    pid: u32,
 }
 
 impl Program for Remote {
@@ -73,6 +75,14 @@ impl Program for Remote {
 
     fn mode(&self) -> Mode {
         Mode::Sidecar
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn conn(&self) -> &'static str {
+        "k1"
     }
 
     fn posted(&self, target: Target) {
@@ -239,6 +249,8 @@ pub(crate) struct Greeted {
     pub(crate) manifest: Manifest,
     region: Arc<Region>,
     pub(crate) root: Option<PathBuf>,
+    /// The program's process id, as its hello said; 0 when it said none.
+    pid: u32,
 }
 
 /// Greet the program at the other end of `stream`, which waits `wait`
@@ -292,6 +304,10 @@ pub(crate) fn greet(
         .ok_or_else(|| refuse("the program named no region".to_string()))?;
     let region = Region::open_shared(&manifest, &region_path).map_err(&refuse)?;
     let root = hello["root"].as_str().map(PathBuf::from);
+    let pid = hello["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .unwrap_or(0);
     Ok(Greeted {
         control,
         reader,
@@ -299,6 +315,7 @@ pub(crate) fn greet(
         manifest,
         region,
         root,
+        pid,
     })
 }
 
@@ -354,6 +371,7 @@ impl Greeted {
             manifest,
             region,
             root,
+            pid,
         } = self;
         let failed = |error: std::io::Error| {
             let reason = format!("a thread could not be started: {error}");
@@ -430,6 +448,7 @@ impl Greeted {
                 control,
                 root,
                 gone,
+                pid,
             }),
             wake_end,
         })
@@ -450,7 +469,7 @@ pub(crate) fn parts(
         )
     })?;
     let content = content::load(root, manifest)?;
-    let front = (linked.front)(manifest, &content, Mode::Sidecar)?;
+    let front = (linked.front)(manifest, &content, Mode::Sidecar, &linked.options)?;
     let home = linked
         .home
         .clone()
@@ -484,9 +503,26 @@ pub fn serve(socket: &Path, linked: &Linked, then: Then) -> Result<Ended, String
     let shared = Arc::new(Shared::new());
     shared.on_this_thread();
     let outside = Outside::default();
+    let name = greeted.manifest.name.clone();
+    let pid = greeted.pid;
     let wired = greeted.wire(&shared, &outside, WhenGone::Detach)?;
     // the attached flag goes up in the region here, and the program is told
-    let mut core = Core::attach(wired.program.clone(), content, log, linked.options, channel);
+    let mut core = Core::attach(
+        wired.program.clone(),
+        content,
+        log,
+        linked.options.clone(),
+        channel,
+    );
+    let pid = if pid == 0 {
+        String::new()
+    } else {
+        format!(" (pid {pid})")
+    };
+    eprintln!(
+        "abai-harness: attached to {name}{pid} as {}",
+        wired.program.conn()
+    );
     core.set_outside(outside);
     let waking = shared.clone();
     core.set_network(connected, Arc::new(move || waking.unpark()));
@@ -579,12 +615,21 @@ pub fn serve_mcp(
             .push(wired);
         Ok(format!("attached to {name}"))
     });
-    let (front, channel) = crate::mcp::serve(io, &manifest, &content, Mode::Sidecar, Some(attach));
     // the client puts each act to the person: that is the consent
+    // the owner's addendum is for the session's agent, not a client's
     let options = crate::core::Options {
         auto: true,
+        addendum: None,
         ..options
     };
+    let (front, channel) = crate::mcp::serve(
+        io,
+        &manifest,
+        &content,
+        Mode::Sidecar,
+        &options,
+        Some(attach),
+    );
     let mut core = Core::attach(
         wired.program.clone(),
         content,

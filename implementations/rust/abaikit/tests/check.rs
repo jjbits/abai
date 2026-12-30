@@ -65,7 +65,14 @@ struct Subject {
 impl Subject {
     /// `vars` are the `SUBJECT_*` variables besides `SUBJECT_ENTRY`.
     fn new(tag: &str, vars: &[(&str, &str)]) -> Self {
-        let dir = std::env::temp_dir().join(format!("abaikit-check-{tag}-{}", std::process::id()));
+        // a directory of its own for each subject: tests run side by side,
+        // and two that shared a tag removed each other's
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "abaikit-check-{tag}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("abai")).unwrap();
         let dir = dir.canonicalize().unwrap();

@@ -29,9 +29,10 @@ pub const INSTANTIATION_DEVIATIONS: &[&str] = &[
 ];
 /// Declared by a manifest that lists `thread`.
 pub const THREAD_DEVIATION: &str = "In thread mode a panic on the harness thread is caught and the program runs on as itself; a program built with panic = \"abort\" has no such isolation and must not declare thread mode (section 6.2).";
-/// Declared by a manifest that lists `sidecar`.
+/// Declared by a manifest that declares `update`.
 pub const UPDATE_DEVIATION: &str = "An update keeps the release it came from and removes older ones: a process that is still running two updates later has lost the files of its release (section 4.6).";
 
+/// Declared by a manifest that lists `sidecar`.
 pub const SIDECAR_DEVIATION: &str = "Under launch the program is attached when it builds its declarations, the first thing in main(), not before main() (section 6.3).";
 
 use crate::region::calls::{CallHandler, Handlers, KnobHandler, Params, StopHandler};
@@ -111,6 +112,7 @@ impl Cell {
                 fields: None,
                 items: None,
                 nullable: None,
+                picture: None,
             },
             on_change: Registered(None),
         }
@@ -220,6 +222,14 @@ impl Cell {
     /// Let the value be null.
     pub fn nullable(mut self) -> Self {
         self.decl.nullable = Some(true);
+        self
+    }
+
+    /// Mark a `read` `string` cell as the absolute path of a picture
+    /// file. A harness that shows pictures gives the agent the picture
+    /// when it reads the cell by name; another gives the path alone.
+    pub fn picture(mut self) -> Self {
+        self.decl.picture = Some(true);
         self
     }
 }

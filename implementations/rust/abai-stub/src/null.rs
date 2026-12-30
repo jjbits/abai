@@ -21,7 +21,7 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use crate::audit::{self, AuditLog, Entry};
+use crate::audit::{self, AuditLog, Entry, elapsed_ms, summarize_answer};
 use crate::env::EnvFn;
 use crate::link::{Harness, Outcome, StubCore, Touch};
 use crate::manifest::{Dispatch, Policy};
@@ -52,6 +52,13 @@ impl Form {
 const KNOB_REASON: &str = "null harness: exercise writes the default";
 const CALL_REASON: &str = "null harness: exercise calls the example";
 const DECISION_REASON: &str = "null harness: the default";
+/// The connection the null harness acts on: it is in the program.
+const CONN: &str = "direct";
+
+/// An audit line of the null harness: the program is this process.
+fn entry(act: &str, name: &str) -> Entry {
+    Entry::new(act, name).pid(std::process::id()).conn(CONN)
+}
 
 /// One thing the exercise drives through a call slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,7 +210,7 @@ impl NullHarness {
                 lines.push(("turn", name.as_str(), word, "no_harness"));
             }
         }
-        lines.push(("mode", "fallback", header::MODE_FALLBACK, "undeclared_mode"));
+        lines.push(("mode", "", header::MODE_FALLBACK, "mode_fallback"));
         for (act, name, word, cause) in lines {
             let count = region[word].swap(0, Ordering::Relaxed);
             if count == 0 {
@@ -220,11 +227,16 @@ impl NullHarness {
                 }
                 _ => {}
             }
+            let counter = match act {
+                "mode" => "abai.mode_fallback".to_string(),
+                _ => format!("{act}:{name}"),
+            };
+            // a counter is no connection's act
             self.record(
                 state,
-                Entry::new("counter", name)
+                Entry::new("counters", &counter)
+                    .pid(std::process::id())
                     .outcome("default")
-                    .text("of", act)
                     .text("cause", cause)
                     .number("count", count),
             );
@@ -255,10 +267,11 @@ impl NullHarness {
                 continue;
             }
             let value = cell.default.clone().unwrap_or(Value::Null);
+            let started = Instant::now();
             if cells::write_scalar_knob(region, index, &value) {
                 self.record(
                     &mut state,
-                    Self::knob_entry(&cell.name, &value, policy, "ok"),
+                    Self::knob_ok(&cell.name, &value, policy, elapsed_ms(started)),
                 );
                 state.knobs_written.push(cell.name.clone());
             } else {
@@ -300,13 +313,30 @@ impl NullHarness {
         }
     }
 
-    fn knob_entry(name: &str, value: &Value, policy: Policy, outcome: &str) -> Entry {
-        Entry::new("knob", name)
-            .outcome(outcome)
+    /// The exercise stands in for the person's consent, on every act it
+    /// makes, whatever the act's policy: the TypeScript null harness
+    /// writes the same.
+    fn consent(_policy: Policy) -> Option<&'static str> {
+        Some("auto")
+    }
+
+    fn knob_ok(name: &str, value: &Value, policy: Policy, ms: u64) -> Entry {
+        entry("knob", name)
             .value("value", value)
+            .outcome("ok")
+            .maybe("consent", Self::consent(policy))
             .text("reason", KNOB_REASON)
-            // the exercise stands in for the person's consent
-            .maybe("consent", (policy == Policy::Confirm).then_some("auto"))
+            .ms(ms)
+    }
+
+    fn knob_failed(name: &str, error: &str, policy: Policy, ms: u64) -> Entry {
+        entry("knob", name)
+            .outcome("error")
+            .text("cause", "error")
+            .maybe("consent", Self::consent(policy))
+            .text("reason", KNOB_REASON)
+            .text("error", error)
+            .ms(ms)
     }
 
     fn job_name(&self, job: Job) -> (&'static str, &str) {
@@ -360,37 +390,36 @@ impl NullHarness {
                     match result {
                         Ok(_) => {
                             cells::write_mirror(region, index, &carried);
-                            self.record(state, Self::knob_entry(&name, &carried, policy, "ok"));
+                            self.record(state, Self::knob_ok(&name, &carried, policy, ms));
                             state.knobs_written.push(name);
                         }
                         Err(error) => {
-                            self.record(
-                                state,
-                                Self::knob_entry(&name, &carried, policy, "failed")
-                                    .text("error", &error),
-                            );
+                            self.record(state, Self::knob_failed(&name, &error, policy, ms));
                             state.failed.push(unexercised(kind, &name, &error));
                         }
                     }
                 }
                 Job::Capability(index) => {
                     let policy = self.core.manifest.capabilities[index].policy;
-                    let entry = |outcome: &str| {
-                        Entry::new("call", &name)
-                            .outcome(outcome)
+                    let line = |outcome: &str| {
+                        entry("capability", &name)
                             .value("params", &carried)
+                            .outcome(outcome)
+                            .maybe("consent", Self::consent(policy))
                             .text("reason", CALL_REASON)
-                            .maybe("consent", (policy == Policy::Confirm).then_some("auto"))
                     };
                     match result {
                         Ok(_) => {
-                            self.record(state, entry("ok").number("ms", ms));
+                            self.record(state, line("ok").ms(ms));
                             state.capabilities_called.push(name);
                         }
                         Err(error) => {
                             self.record(
                                 state,
-                                entry("failed").text("error", &error).number("ms", ms),
+                                line("error")
+                                    .text("error", &error)
+                                    .text("cause", "error")
+                                    .ms(ms),
                             );
                             state.failed.push(unexercised(kind, &name, &error));
                         }
@@ -536,6 +565,8 @@ impl NullHarness {
 
 impl Harness for NullHarness {
     fn touch(&self, touch: Touch) -> Outcome {
+        // the null harness settles at once: what it takes is measured
+        let asked = Instant::now();
         let outcome = {
             let mut state = self.lock();
             match &touch {
@@ -547,11 +578,9 @@ impl Harness for NullHarness {
                         // nobody may be asked: not a decision reached
                         self.record(
                             &mut state,
-                            Entry::new("decision", name)
+                            entry("decision", name)
                                 .outcome("default")
-                                .text("source", "default")
-                                .text("cause", "forbidden")
-                                .value("value", &decision.default),
+                                .text("cause", "forbidden"),
                         );
                         return Outcome::Default;
                     }
@@ -559,26 +588,29 @@ impl Harness for NullHarness {
                     push_once(&mut state.reached_decisions, name);
                     self.record(
                         &mut state,
-                        Entry::new("decision", name)
+                        entry("decision", name)
+                            .raw("value", summarize_answer(decision, &decision.default))
                             .outcome("default")
-                            .text("source", "default")
                             .text("cause", "answered")
-                            .value("value", &decision.default)
-                            .text("reason", DECISION_REASON),
+                            .text("reason", DECISION_REASON)
+                            .ms(elapsed_ms(asked)),
                     );
                     Outcome::Default
                 }
                 Touch::Turn { name, .. } => {
                     state.turns += 1;
                     push_once(&mut state.reached_turns, name);
-                    self.record(&mut state, Entry::new("turn", name).outcome("ok"));
+                    self.record(
+                        &mut state,
+                        entry("turn", name).outcome("ok").ms(elapsed_ms(asked)),
+                    );
                     Outcome::Done
                 }
                 Touch::Install | Touch::Session => {
                     state.touchpoints += 1;
                     self.record(
                         &mut state,
-                        Entry::new("touchpoint", &touch.label()).outcome("ok"),
+                        entry("touchpoint", &touch.label()).outcome("ok"),
                     );
                     Outcome::Done
                 }

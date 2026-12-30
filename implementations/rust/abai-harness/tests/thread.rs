@@ -10,7 +10,7 @@ use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use abai_harness::attention::WatchOp;
-use abai_harness::core::{Code, Options, UserChannel};
+use abai_harness::core::{Code, EVENT_DROPPED, Options, UserChannel};
 use abai_harness::embedded::{Linked, RunEnd, Wake};
 use abai_stub::app::{Abaigram, Answer, DecisionPoint};
 use abai_stub::declare::{Capability, Cell, Decision, Declarations, Event, Turn};
@@ -43,6 +43,20 @@ impl Drop for Fixture {
 }
 
 fn fixture_with(label: &str, budget: Option<u32>) -> Fixture {
+    fixture_options(
+        label,
+        budget.map(|wakes| (Some(wakes), None)),
+        Options::default(),
+    )
+}
+
+/// A fixture whose manifest declares `budget` (wakes per minute, tokens
+/// per hour), and whose harness runs with `options`.
+fn fixture_options(
+    label: &str,
+    budget: Option<(Option<u32>, Option<u64>)>,
+    options: Options,
+) -> Fixture {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "abai-thread-{label}-{}-{}",
@@ -70,6 +84,12 @@ fn fixture_with(label: &str, budget: Option<u32>) -> Fixture {
         .audit_path("audit.jsonl")
         .cell(Cell::int("count", "A count.").cadence(100))
         .cell(Cell::int("step", "The step.").knob(1))
+        .cell(
+            Cell::string("label", "A label.")
+                .knob("a")
+                .timeout("300ms")
+                .on_change(|_| Ok(())),
+        )
         .event(
             Event::new("alarm", "Something is wrong.")
                 .payload(Schema::new().field("level", Field::int()))
@@ -109,17 +129,17 @@ fn fixture_with(label: &str, budget: Option<u32>) -> Fixture {
             "At the limit.",
         ))
         .turn(Turn::new("each_lap", "5s", "After a lap."));
-    if let Some(wakes) = budget {
-        declarations = declarations.budget(Some(wakes), None);
+    if let Some((wakes, tokens)) = budget {
+        declarations = declarations.budget(wakes, tokens);
     }
 
     let script = Script::default();
     let user = User::default();
     let (front_script, channel_user) = (script.clone(), user.clone());
     let linked = Linked {
-        front: Box::new(move |_, _, _| Ok(Box::new(Scripted(front_script.clone())))),
+        front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(front_script.clone())))),
         channel: Box::new(move || Some(Box::new(channel_user.clone()) as Box<dyn UserChannel>)),
-        options: Options::default(),
+        options,
         home: None,
         env: None,
     };
@@ -175,6 +195,94 @@ fn an_event_declared_to_wake_wakes_the_agent_on_its_own_thread() {
 }
 
 #[test]
+fn an_event_named_by_wake_wakes_the_agent_beyond_the_manifests_wakes() {
+    // a name the manifest does not declare is taken as it is
+    let options = Options {
+        wakes: vec!["tick".to_string(), "nowhere".to_string()],
+        ..Options::default()
+    };
+    let f = fixture_options("wake-option", None, options);
+    assert!(f.app.attach());
+    let tick = f.app.event("tick").unwrap();
+    let backlog = f.app.event("backlog").unwrap();
+
+    tick.emit(|_| {});
+    let wakes = f.script.wait_for(1);
+    assert_eq!(reasons(&wakes[0]), ["event tick {}"]);
+
+    // an event not named still wakes only by its declaration
+    backlog.emit(|p| p.int("depth", 50));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(f.script.wakes().len(), 1);
+}
+
+#[test]
+fn a_budget_given_to_the_harness_takes_the_place_of_the_manifests_wakes_per_minute() {
+    let options = Options {
+        budget: Some(1),
+        ..Options::default()
+    };
+    let f = fixture_options("budget-option", Some((Some(5), Some(1000))), options);
+    assert!(f.app.attach());
+    let (sent, status) = std::sync::mpsc::channel();
+    f.script.then(move |core, _| {
+        sent.send(core.budget().status(Instant::now())).unwrap();
+    });
+    let alarm = f.app.event("alarm").unwrap();
+    alarm.emit(|p| p.int("level", 1));
+    f.script.wait_for(1);
+    let status = status.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(status["wakes_per_minute"], 1, "{status}");
+    // the tokens per hour are still the manifest's
+    assert_eq!(status["tokens_per_hour"], 1000, "{status}");
+
+    // the one wake a minute is spent: the next alarm is held
+    alarm.emit(|p| p.int("level", 2));
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(f.script.wakes().len(), 1);
+}
+
+#[test]
+fn events_the_ring_lost_wake_the_agent() {
+    let f = fixture("dropped");
+    assert!(f.app.attach());
+    let alarm = f.app.event("alarm").unwrap();
+    let tick = f.app.event("tick").unwrap();
+
+    // the agent's first step holds the harness thread while the program
+    // emits more than the ring holds
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    f.script.then(move |core, _| {
+        // the harness's own event wakes, though no manifest declares it
+        let mut payload = serde_json::Map::new();
+        payload.insert("count".to_string(), json!(3));
+        assert_eq!(
+            core.waking(&[(EVENT_DROPPED.to_string(), payload)]),
+            [r#"event abai.events.dropped {"count":3}"#]
+        );
+        held.recv_timeout(Duration::from_secs(5)).unwrap();
+    });
+    alarm.emit(|p| p.int("level", 1));
+    let started = Instant::now();
+    while f.script.threads.lock().unwrap().is_empty() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no wake came");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for _ in 0..1000 {
+        tick.emit(|_| {});
+    }
+    go.send(()).unwrap();
+
+    let wakes = f.script.wait_for(2);
+    let lost = reasons(&wakes[1]);
+    assert!(
+        lost.iter()
+            .any(|reason| reason.starts_with("event abai.events.dropped {\"count\":")),
+        "{lost:?}"
+    );
+}
+
+#[test]
 fn a_decision_blocks_only_the_thread_that_asks_and_is_answered_live() {
     let f = fixture("decide");
     assert!(f.app.attach());
@@ -194,7 +302,7 @@ fn a_decision_blocks_only_the_thread_that_asks_and_is_answered_live() {
     let on_limit = f.app.decision("on_limit").unwrap();
     assert_eq!(on_limit.ask(&json!({})), Answer::Agent(json!("wrap")));
     assert!(f.app.turn("each_lap").unwrap().give());
-    assert_eq!(audit(&f), ["decision on_limit ok", "turn each_lap ok"]);
+    assert_eq!(audit(&f), ["decision on_limit agent", "turn each_lap ok"]);
 }
 
 #[test]
@@ -312,7 +420,10 @@ fn beyond_the_budget_wakes_are_held_a_turn_is_skipped_and_a_decision_still_wakes
     assert!(matches!(wakes[2], Wake::Decision { .. }), "{:?}", wakes[2]);
     assert_eq!(
         audit(&f),
-        ["turn each_lap default cause=budget", "decision on_limit ok"]
+        [
+            "turn each_lap default cause=budget",
+            "decision on_limit agent"
+        ]
     );
 }
 
@@ -332,7 +443,7 @@ fn a_handler_on_the_harness_thread_that_reaches_a_touchpoint_does_not_wait_for_i
     // nobody audited it, so it was counted
     let word = f.app.region().layout.decision_counter("on_limit").unwrap();
     assert_eq!(f.app.region()[word].load(Ordering::Relaxed), 1);
-    assert_eq!(audit(&f), ["call asks_back ok"]);
+    assert_eq!(audit(&f), ["capability asks_back ok"]);
 }
 
 #[test]
@@ -405,7 +516,10 @@ fn a_session_stays_open_while_the_program_goes_on_and_is_served() {
     assert!(session.join().unwrap());
     let said = f.user.said.lock().unwrap().clone();
     assert_eq!(said, ["a session", "you said hello"]);
-    assert_eq!(audit(&f), ["decision on_limit ok", "touchpoint session ok"]);
+    assert_eq!(
+        audit(&f),
+        ["decision on_limit agent", "touchpoint session ok"]
+    );
     // the harness stays after the session
     assert!(f.app.region().attached());
 }
@@ -441,7 +555,7 @@ fn there_are_no_watches_in_turns_mode() {
     let turns = |name: &str| (name == "ABAI_MODE").then(|| "turns".to_string());
     let script = f.script.clone();
     let linked = Linked {
-        front: Box::new(move |_, _, _| Ok(Box::new(Scripted(script.clone())))),
+        front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(script.clone())))),
         channel: Box::new(|| None),
         options: Options::default(),
         home: None,
@@ -464,4 +578,21 @@ fn there_are_no_watches_in_turns_mode() {
         assert_eq!(core.add_timer(1.0, "x").unwrap_err().code, Code::Invalid);
     });
     assert!(app.turn("each_lap").unwrap().give());
+}
+
+#[test]
+fn a_sized_knob_write_the_program_never_takes_is_audited_as_failed() {
+    let f = fixture("knob-timeout");
+    assert!(f.app.attach());
+    // woken by an event, the agent writes a sized knob; the program
+    // reaches no safepoint within the knob's timeout
+    f.script.then(|core, _| {
+        let error = core
+            .set("label", &json!("b"), "nobody will take this")
+            .unwrap_err();
+        assert_eq!(error.code, Code::Timeout);
+    });
+    f.app.event("alarm").unwrap().emit(|p| p.int("level", 1));
+    f.script.wait_for(1);
+    assert_eq!(audit(&f), ["knob label failed cause=timeout"]);
 }

@@ -111,6 +111,27 @@ fn messages(conversation: &[Message]) -> Value {
         let (role, blocks) = match message {
             Message::User(text) if text.trim().is_empty() => ("user", Vec::new()),
             Message::User(text) => ("user", vec![json!({"type": "text", "text": text})]),
+            // each picture after a line that names it; in a message
+            // with tool results these come after the results, below
+            Message::Pictures(pictures) => (
+                "user",
+                pictures
+                    .iter()
+                    .flat_map(|picture| {
+                        [
+                            json!({"type": "text", "text": picture.caption()}),
+                            json!({
+                                "type": "image",
+                                "source": {
+                                    "type": "base64",
+                                    "media_type": picture.media_type,
+                                    "data": &*picture.data,
+                                },
+                            }),
+                        ]
+                    })
+                    .collect(),
+            ),
             Message::Assistant {
                 raw: Some(Value::Array(blocks)),
                 ..
@@ -600,6 +621,132 @@ mod tests {
                 {"type": "tool_result", "tool_use_id": "t1", "content": "ok"},
                 {"type": "text", "text": "[abai wake] a turn"}
             ]})
+        );
+    }
+
+    #[test]
+    fn pictures_follow_what_they_came_with() {
+        let picture = |path: &str| crate::model::Picture {
+            path: path.to_string(),
+            media_type: "image/png",
+            data: "QUJD".into(),
+            label: "capability capture, field shot".to_string(),
+        };
+        let image = json!({"type": "image", "source": {
+            "type": "base64", "media_type": "image/png", "data": "QUJD"
+        }});
+        // after a round of tool results: in the same user message, after
+        // every result
+        let conversation = [
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![
+                    ToolCall {
+                        id: "t1".to_string(),
+                        name: "abai_call".to_string(),
+                        input: json!({}),
+                    },
+                    ToolCall {
+                        id: "t2".to_string(),
+                        name: "abai_cells".to_string(),
+                        input: json!({}),
+                    },
+                ],
+                raw: None,
+            },
+            Message::Results(vec![
+                ToolResult {
+                    id: "t1".to_string(),
+                    content: "{\"shot\":\"/tmp/a.png\"}".to_string(),
+                    is_error: false,
+                },
+                ToolResult {
+                    id: "t2".to_string(),
+                    content: "{}".to_string(),
+                    is_error: false,
+                },
+            ]),
+            Message::Pictures(vec![picture("/tmp/a.png"), picture("/tmp/b.png")]),
+        ];
+        assert_eq!(
+            messages(&conversation)[1],
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "t1", "content": "{\"shot\":\"/tmp/a.png\"}"},
+                {"type": "tool_result", "tool_use_id": "t2", "content": "{}"},
+                {"type": "text", "text": "Picture from capability capture, field shot: /tmp/a.png"},
+                image,
+                {"type": "text", "text": "Picture from capability capture, field shot: /tmp/b.png"},
+                image,
+            ]})
+        );
+        // after the text of a wake: the same message, after the text
+        let wake = [
+            Message::User("[abai wake] look".to_string()),
+            Message::Pictures(vec![picture("/tmp/a.png")]),
+        ];
+        assert_eq!(
+            messages(&wake),
+            json!([{"role": "user", "content": [
+                {"type": "text", "text": "[abai wake] look"},
+                {"type": "text", "text": "Picture from capability capture, field shot: /tmp/a.png"},
+                image,
+            ]}])
+        );
+        // a note after the pictures stays after them, and the next
+        // round's results are a message of their own
+        let mut longer = conversation.to_vec();
+        longer.push(Message::User("[picture no longer shown]".to_string()));
+        longer.push(conversation[0].clone());
+        longer.push(conversation[1].clone());
+        let sent = messages(&longer);
+        assert_eq!(sent.as_array().unwrap().len(), 4, "{sent}");
+        let first = sent[1]["content"].as_array().unwrap();
+        let kinds: Vec<&str> = first
+            .iter()
+            .map(|block| block["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "tool_result",
+                "tool_result",
+                "text",
+                "image",
+                "text",
+                "image",
+                "text"
+            ]
+        );
+        assert_eq!(sent[3]["content"].as_array().unwrap().len(), 2);
+        // results that come to a message which has pictures go before them
+        let late = [
+            conversation[0].clone(),
+            Message::Results(vec![ToolResult {
+                id: "t1".to_string(),
+                content: "a".to_string(),
+                is_error: false,
+            }]),
+            Message::Pictures(vec![picture("/tmp/a.png")]),
+            Message::Results(vec![ToolResult {
+                id: "t2".to_string(),
+                content: "b".to_string(),
+                is_error: false,
+            }]),
+        ];
+        let kinds: Vec<String> = messages(&late)[1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|block| block["type"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(kinds, ["tool_result", "tool_result", "text", "image"]);
+        // an entry with no picture left sends nothing
+        assert_eq!(
+            messages(&[
+                Message::User("hello".to_string()),
+                Message::Pictures(Vec::new())
+            ]),
+            json!([{"role": "user", "content": [{"type": "text", "text": "hello"}]}])
         );
     }
 

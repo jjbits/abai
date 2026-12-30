@@ -472,6 +472,19 @@ fn assert_updated_at_start(f: &Fixture) {
     assert!(stamp.get("due").is_some(), "{stamp}");
     assert!(stamp.get("checked").is_some(), "{stamp}");
     assert_eq!(stamp["result"], "updated", "{stamp}");
+    // the update's audit line carries the program's pid: the program's
+    // own when the harness is linked in, the parent's when the program
+    // runs `abai-harness update`
+    let audit =
+        std::fs::read_to_string(f.dir.join(".abai/audit").join(format!("{}.jsonl", f.name)))
+            .unwrap();
+    let update: Value = audit
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|line| line["act"] == "update")
+        .expect("the update is audited");
+    assert_eq!(update["pid"].to_string(), pid, "{update}");
+    assert!(update.get("conn").is_none(), "{update}");
 }
 
 #[test]
@@ -606,7 +619,9 @@ fn a_stub_alone_program_finds_the_harness_beside_it_for_doctor() {
         "{stdout}\n{stderr}"
     );
     // the online half came from the binary beside the program: it says no model is set
-    assert!(stdout.contains("fail model:"), "{stdout}\n{stderr}");
+    assert!(stdout.contains("fail online:"), "{stdout}\n{stderr}");
+    // and how updating stands, from the manifest the entry handed over
+    assert!(stdout.contains("update: source "), "{stdout}\n{stderr}");
     assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
 }
 

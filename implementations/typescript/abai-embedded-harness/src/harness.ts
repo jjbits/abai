@@ -7,7 +7,7 @@
 // tools. Ported from arx-06-0's harness core and generalized: decisions
 // are the manifest's, not a fixed hook list.
 import type { CapabilityDecl, Consent, DecisionDecl, Manifest, MessageRecord } from "@abaigram/abai-stub";
-import { durationMs, validateManifest } from "@abaigram/abai-stub";
+import { durationMs, isDuration, validateManifest } from "@abaigram/abai-stub";
 import { AiipError, type AiipMessage, type AiipSendResult } from "./net/client.ts";
 import type { SpawnFn } from "./net/daemon.ts";
 import { type Classified, classify, encodeMessage } from "./net/envelope.ts";
@@ -66,6 +66,9 @@ export interface Launcher {
 
 /** Library events that wake the agent without a declaration (section 5.6): the program's exit, and what a pause holds. */
 export const ALWAYS_WAKE: ReadonlySet<string> = new Set(["abai.lifecycle.exited", "abai.pause.blocked"]);
+
+/** The longest wait a Node timer takes (2^31 - 1 ms). */
+const MAX_TIMER_MS = 2_147_483_647;
 
 export interface HarnessDeps {
 	now?: () => number;
@@ -134,7 +137,7 @@ export interface HarnessStatus {
 	messages?: { sent: number; received: number };
 	watches: WatchInfo[];
 	timers: TimerInfo[];
-	budget: { perMinute: number | undefined; used: number };
+	budget: { perMinute: number | undefined; used: number; tokensPerHour: number | undefined; tokensUsed: number };
 	wakesPending: number;
 	transcriptLines: number;
 	lastError: string | null;
@@ -191,6 +194,8 @@ export class Harness {
 	/** The mode the attached program selected (its hello); kept with the manifest after a detach. */
 	private _mode: string | undefined;
 	private _identity: string;
+	/** The `use` content (section 8): the abaigrammer's text for sessions and live operation. */
+	private _use: string | undefined;
 	private claims: string[] = [];
 	private readonly pending = new Map<string, PendingDecision>();
 	private readonly pendingTurns = new Map<string, TransportTurn>();
@@ -229,6 +234,22 @@ export class Harness {
 	private applyManifest(manifest: Manifest): void {
 		this._manifest = manifest;
 		if (this.options.budget === undefined) this.scheduler.budget = manifest.attention?.budget?.wakes_per_minute;
+		this.scheduler.tokenBudget = manifest.attention?.budget?.tokens_per_hour;
+	}
+
+	/** The tokens a model answer used, counted against the manifest's `tokens_per_hour` (section 5.6). */
+	noteTokens(tokens: number): void {
+		this.scheduler.spent(tokens, this.now());
+		// a wake noted before this answer may now be held: nothing else would deliver it when the hour frees
+		if (this.scheduler.pendingNotes > 0) this.armBudgetRetry();
+	}
+
+	/** How long a `confirm` waits for the person: the manifest's `policy.confirm_timeout`, else 60 s (section 10). */
+	confirmTimeoutMs(): number {
+		const declared = this._manifest?.policy?.confirm_timeout;
+		if (declared === undefined || !isDuration(declared)) return 60_000;
+		// a timer takes no more than this; beyond it Node fires at once or refuses
+		return Math.min(durationMs(declared), MAX_TIMER_MS);
 	}
 
 	get attached(): boolean {
@@ -438,10 +459,12 @@ export class Harness {
 			const violations = validateManifest(manifest);
 			if (violations.length > 0)
 				throw new Error(`the program's manifest does not validate: ${violations.join("; ")}`);
+			// read before anything is applied: a failure here leaves the earlier program's manifest, identity and use together
+			const content = await transport.content();
 			this.applyManifest(manifest);
 			this._mode = transport.hello.mode;
-			const content = await transport.content();
 			this._identity = content.identity;
+			this._use = content.use;
 			// the run's network (section 7): found or started, joined when the environment hands it an invite;
 			// a declared `required` network that cannot be had refuses the attach here
 			const previous = this.net;
@@ -579,7 +602,7 @@ export class Harness {
 				if (this.transport !== transport) return;
 				// beyond the attention budget a turn returns at once with nothing done, audited with reason budget (5.6)
 				if (!this.scheduler.allowed(this.now())) {
-					this.ring.note(`# turn ${turn.id} ${turn.name} returned at once: the wake budget is spent`);
+					this.ring.note(`# turn ${turn.id} ${turn.name} returned at once: the attention budget is spent`);
 					transport.endTurn(turn.id, "budget");
 					return;
 				}
@@ -935,9 +958,11 @@ export class Harness {
 		this.pending.set(decision.id, entry);
 		const due = Math.max(0, Math.round((decision.deadline - this.now()) / 1000));
 		const options = decl?.options ? ` options: ${decl.options.join(", ")}` : "";
+		// the abaigrammer's text for this decision (section 8), as a turn's content follows its line
+		const content = decision.content === undefined ? "" : `\n${decision.content}`;
 		this.wake(
 			"decision",
-			`decision ${decision.id} ${decision.name} due in ${due}s: ${summary}${options}`,
+			`decision ${decision.id} ${decision.name} due in ${due}s: ${summary}${options}${content}`,
 			decision.id,
 		);
 	}
@@ -1147,7 +1172,12 @@ export class Harness {
 			touchpoints: [...this.pendingTouchpoints.values()].map(({ id, kind }) => ({ id, kind })),
 			watches: this.watches(),
 			timers: this.timers(),
-			budget: { perMinute: this.scheduler.budget, used: this.scheduler.used(this.now()) },
+			budget: {
+				perMinute: this.scheduler.budget,
+				used: this.scheduler.used(this.now()),
+				tokensPerHour: this.scheduler.tokenBudget,
+				tokensUsed: this.scheduler.tokensUsed(this.now()),
+			},
 			wakesPending: this.scheduler.pendingNotes,
 			transcriptLines: this.ring.size,
 			lastError: this.lastError,
@@ -1180,6 +1210,7 @@ export class Harness {
 		if (!manifest) throw new Error("no manifest yet: attach first");
 		return composeSystemPrompt({
 			identity: this._identity,
+			use: this._use,
 			manifest,
 			mode: this.promptMode(manifest),
 			options: this.options,

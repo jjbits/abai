@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
@@ -80,6 +80,8 @@ interface Bound {
 	app: ReturnType<typeof createAbaigram>;
 	binding: HarnessBinding;
 	auditPath: string;
+	/** The program's root, where its content files live. */
+	root: string;
 	records(): Array<Record<string, unknown>>;
 	decisions: DecisionRequest[];
 	events: LiveEvent[];
@@ -115,6 +117,7 @@ async function bind(extra: Partial<AbaigramOptions> = {}): Promise<Bound> {
 		app,
 		binding,
 		auditPath,
+		root: dir,
 		decisions,
 		events,
 		records: () =>
@@ -205,6 +208,34 @@ describe("decisions through the binding", () => {
 			value: { option: "scale_up" },
 			conn: "direct",
 		});
+	});
+
+	test("a content file that cannot be read leaves the decision with the agent, without content", async () => {
+		const { app, binding, decisions, root } = await bind();
+		// a directory where the file should be: reading it fails
+		mkdirSync(join(root, "abai", "turns", "on_backlog.md"), { recursive: true });
+		const backlog = app.decide<string>("on_backlog", { depth: 20 });
+		await tick();
+		expect(decisions.map((d) => d.name)).toEqual(["on_backlog"]);
+		expect(decisions[0].content).toBeUndefined();
+		binding.answerDecision(decisions[0].id, "scale_up", "growing");
+		await expect(backlog).resolves.toBe("scale_up");
+	});
+
+	test("a decision carries its content file when the program has one, and undefined when not", async () => {
+		const { app, binding, decisions, root } = await bind();
+		mkdirSync(join(root, "abai", "turns"), { recursive: true });
+		writeFileSync(join(root, "abai", "turns", "on_backlog.md"), "Scale up only when the batch is large.\n");
+		const backlog = app.decide<string>("on_backlog", { depth: 20 });
+		const shape = app.decide("on_shape", {});
+		await tick();
+		expect(decisions.map((d) => d.name)).toEqual(["on_backlog", "on_shape"]);
+		expect(decisions[0].content).toBe("Scale up only when the batch is large.\n");
+		expect(decisions[1].content).toBeUndefined();
+		binding.answerDecision(decisions[0].id, "wait", "fine");
+		binding.answerDecision(decisions[1].id, null, "fine");
+		await expect(backlog).resolves.toBe("wait");
+		await expect(shape).resolves.toEqual({ n: 0 });
 	});
 
 	test("an invalid answer is refused and the program applies the default", async () => {
@@ -454,6 +485,32 @@ describe("cells, knobs and events through the binding", () => {
 		expect(seen).toEqual(["a very l"]);
 		expect(app.knob("label").get()).toBe("a very l");
 		await expect(binding.writeKnob("label", "x", "no safepoint")).resolves.toMatchObject({ outcome: "failed" });
+	});
+
+	test("a sized knob write its handler refuses leaves the cell as it was", async () => {
+		const { app, binding, records } = await bind();
+		app.knob<string>("label").onChange((value) => {
+			if (value === "no") throw new Error("not that one");
+		});
+		const kept = binding.writeKnob("label", "yes", "rename");
+		await tick();
+		app.safepoint();
+		await expect(kept).resolves.toEqual({ value: "yes", outcome: "done" });
+		const version = binding.readCells().cells.label;
+		const refused = binding.writeKnob("label", "no", "rename again");
+		await tick();
+		app.safepoint();
+		await expect(refused).resolves.toEqual({ outcome: "failed", error: "not that one", code: "error" });
+		expect(app.knob("label").get()).toBe("yes");
+		expect(binding.readCells().cells.label).toEqual(version);
+		expect(
+			records()
+				.filter((r) => r.act === "knob")
+				.map((r) => [r.outcome, r.value]),
+		).toEqual([
+			["ok", "yes"],
+			["error", undefined],
+		]);
 	});
 
 	test("events reach the harness live, and the ring reports what it dropped", async () => {

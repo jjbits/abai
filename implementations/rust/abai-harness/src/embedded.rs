@@ -83,12 +83,18 @@ pub trait Front: Send {
     fn undecided(&self) -> &'static str {
         "the agent's turn ended without deciding"
     }
+
+    /// The core has just detached from a program that went, and the loop
+    /// goes on without it. Nothing by default: the transcript says so.
+    fn detached(&mut self, _core: &mut Core) {}
 }
 
-/// Makes the front end at attach. An error here fails the attach before
-/// anything is touched: no model configured is the usual one.
-pub type FrontFactory =
-    Box<dyn Fn(&Manifest, &Content, Mode) -> Result<Box<dyn Front>, String> + Send + Sync>;
+/// Makes the front end at attach, given the options the core is given. An
+/// error here fails the attach before anything is touched: no model
+/// configured is the usual one.
+pub type FrontFactory = Box<
+    dyn Fn(&Manifest, &Content, Mode, &Options) -> Result<Box<dyn Front>, String> + Send + Sync,
+>;
 /// Makes the user channel at attach, or none.
 pub type ChannelFactory = Box<dyn Fn() -> Option<Box<dyn UserChannel>> + Send + Sync>;
 
@@ -96,8 +102,8 @@ pub type ChannelFactory = Box<dyn Fn() -> Option<Box<dyn UserChannel>> + Send + 
 struct InProcess {
     stub: Arc<StubCore>,
     /// Every call runs on the calling thread, whatever the mode: the
-    /// process is the standard entry's, and has no program thread that
-    /// would reach a safepoint.
+    /// process is the standard entry's, serving an MCP client, and has
+    /// no program thread that would reach a safepoint.
     inline: bool,
 }
 
@@ -108,6 +114,12 @@ impl Program for InProcess {
 
     fn manifest(&self) -> &Manifest {
         &self.stub.manifest
+    }
+
+    /// The MCP server in the program's process is the connection `mcp`,
+    /// as the TypeScript harness names it; a linked harness is `direct`.
+    fn conn(&self) -> &'static str {
+        if self.inline { "mcp" } else { "direct" }
     }
 
     fn mode(&self) -> Mode {
@@ -245,21 +257,21 @@ fn session(core: &mut Core, front: &mut dyn Front) -> RunEnd {
 pub(crate) fn end_touchpoint(core: &mut Core, name: &str, end: RunEnd) -> Outcome {
     match end {
         RunEnd::Done => {
-            core.record_touch("touchpoint", name, "ok", None);
+            core.record_touch(name, "ok", None);
             Outcome::Done
         }
         RunEnd::Failed(reason) => {
-            core.record_touch("touchpoint", name, "failed", Some(&reason));
+            core.record_touch(name, "failed", Some(&reason));
             Outcome::Refused(reason)
         }
         RunEnd::Unreachable(reason) => {
-            core.record_touch("touchpoint", name, "default", Some("detached"));
+            core.record_touch(name, "default", Some("detached"));
             core.lose_agent(&reason);
             Outcome::Detached
         }
         // the agent is not lost: the harness is going, and says so itself
         RunEnd::Cut => {
-            core.record_touch("touchpoint", name, "default", Some("detached"));
+            core.record_touch(name, "default", Some("detached"));
             Outcome::Detached
         }
     }
@@ -290,7 +302,7 @@ pub(crate) fn serve_touch(
             timeout,
         } => {
             let left = (asked + timeout).saturating_duration_since(Instant::now());
-            let id = match core.open_decision(&name, context.clone(), left) {
+            let id = match core.open_decision(&name, context.clone(), asked, left) {
                 Ok(id) => id,
                 Err(outcome) => return outcome,
             };
@@ -323,32 +335,33 @@ pub(crate) fn serve_touch(
             let deadline = asked + timeout;
             let now = Instant::now();
             if now >= deadline {
-                core.record_touch("turn", &name, "default", Some("timeout"));
+                core.record_turn(&name, "default", Some("timeout"), asked);
                 return Outcome::Default;
             }
             if !core.budget().allows(now) {
                 // beyond the budget a turn returns at once with nothing done
-                core.record_touch("turn", &name, "default", Some("budget"));
+                core.record_turn(&name, "default", Some("budget"), asked);
                 return Outcome::Default;
             }
             let wake = Wake::Turn { name: name.clone() };
             match run_front(core, front, Step::Wake(&wake, Some(deadline))) {
                 RunEnd::Done | RunEnd::Failed(_) => {
-                    let outcome = if Instant::now() > deadline || !still_wanted() {
-                        "timeout"
+                    // past its deadline the program has gone on: it took
+                    // the default
+                    if Instant::now() > deadline || !still_wanted() {
+                        core.record_turn(&name, "default", Some("timeout"), asked);
                     } else {
-                        "ok"
-                    };
-                    core.record_touch("turn", &name, outcome, None);
+                        core.record_turn(&name, "ok", None, asked);
+                    }
                     Outcome::Done
                 }
                 RunEnd::Unreachable(reason) => {
-                    core.record_touch("turn", &name, "default", Some("detached"));
+                    core.record_turn(&name, "default", Some("detached"), asked);
                     core.lose_agent(&reason);
                     Outcome::Detached
                 }
                 RunEnd::Cut => {
-                    core.record_touch("turn", &name, "default", Some("detached"));
+                    core.record_turn(&name, "default", Some("detached"), asked);
                     Outcome::Detached
                 }
             }
@@ -441,12 +454,15 @@ impl Linked {
         ));
         #[cfg(unix)]
         let connected = crate::network::connect(&|name| self.env(name), &stub.manifest)?;
-        let (front, channel) = crate::mcp::serve(io, &stub.manifest, &content, stub.mode, None);
         // the client puts each act to the person: that is the consent
+        // the owner's addendum is for the session's agent, not a client's
         let options = Options {
             auto: true,
-            ..self.options
+            addendum: None,
+            ..self.options.clone()
         };
+        let (front, channel) =
+            crate::mcp::serve(io, &stub.manifest, &content, stub.mode, &options, None);
         let shared = Arc::new(crate::thread::Shared::new());
         shared.on_this_thread();
         crate::thread::wake_this_thread(&stub.region);
@@ -488,11 +504,11 @@ impl Embedded for Linked {
         let content = content::load(&root, &stub.manifest)?;
         // no model configured is said at once, before anything that can
         // take time
-        let front = (self.front)(&stub.manifest, &content, stub.mode)?;
+        let front = (self.front)(&stub.manifest, &content, stub.mode, &self.options)?;
         // a program that requires a network and has none attaches no agent
         #[cfg(unix)]
         let connected = crate::network::connect(&|name| self.env(name), &stub.manifest)?;
-        let options = self.options;
+        let options = self.options.clone();
         let home = self
             .home
             .clone()
@@ -522,7 +538,7 @@ impl Embedded for Linked {
             });
         }
         #[allow(unused_mut)]
-        let mut core = Core::attach(program, content, log, self.options, channel);
+        let mut core = Core::attach(program, content, log, self.options.clone(), channel);
         // in turns mode a message is read at the next touchpoint
         #[cfg(unix)]
         core.set_network(connected, Arc::new(|| {}));
@@ -580,6 +596,8 @@ impl Embedded for Linked {
             now_ms: abai_stub::time::now_ms(),
             timeouts: crate::update::Timeouts::default(),
             say: &mut say,
+            // the harness is linked into the program
+            pid: std::process::id(),
         });
         Some(outcome.into_stub(&stub.manifest.name))
     }
@@ -601,12 +619,14 @@ pub fn embedded() -> Box<dyn Embedded> {
 /// terminal as the user channel when there is one.
 pub fn linked() -> Linked {
     Linked {
-        front: Box::new(|manifest, content, mode| {
+        front: Box::new(|manifest, content, mode, options| {
             let home = config::home(&process_env)
                 .ok_or("neither ABAI_HOME nor HOME is set, so no model is configured")?;
             let settings = config::load_config(&home)?;
             let model = resolve(&home, &settings, &process_env)?;
-            Ok(Box::new(Agent::new(model, manifest, content, mode)))
+            Ok(Box::new(Agent::new(
+                model, manifest, content, mode, options,
+            )))
         }),
         channel: Box::new(|| {
             // ABAI_CHANNEL says which; unset, a terminal on stdin is the user

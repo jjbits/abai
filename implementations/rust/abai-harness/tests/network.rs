@@ -94,7 +94,7 @@ fn fixture(name: &str) -> Fixture {
     let script = Script::default();
     let front_script = script.clone();
     let linked = Linked {
-        front: Box::new(move |_, _, _| Ok(Box::new(Scripted(front_script.clone())))),
+        front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(front_script.clone())))),
         channel: Box::new(|| Some(Box::new(User::default()) as Box<dyn UserChannel>)),
         options: Options::default(),
         home: None,
@@ -194,12 +194,32 @@ fn a_members_message_wakes_the_agent_and_its_answer_reaches_the_member() {
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(lines[1]["direction"], "received");
-    assert_eq!(lines[1]["body"], "are you there?");
-    assert_eq!(lines[1]["network"], "world");
-    assert_eq!(lines[2]["direction"], "sent");
+    assert_eq!(lines[1]["params"]["direction"], "received");
+    assert_eq!(lines[1]["value"], "are you there?");
+    assert_eq!(lines[1]["params"]["network"], "world");
+    assert_eq!(lines[2]["params"]["direction"], "sent");
     assert_eq!(lines[2]["reason"], "to answer");
-    assert_eq!(lines[2]["re"], asked.id.as_str());
+    assert_eq!(lines[2]["params"]["re"], asked.id.as_str());
+    // a message line has the TypeScript record's fields, in its order
+    let keys =
+        |line: &Value| -> Vec<String> { line.as_object().unwrap().keys().cloned().collect() };
+    assert_eq!(
+        keys(&lines[2]),
+        [
+            "ts", "pid", "conn", "act", "name", "id", "params", "value", "outcome", "reason", "ms"
+        ]
+    );
+    assert_eq!(lines[2]["pid"], std::process::id());
+    assert_eq!(lines[2]["conn"], "direct");
+    assert_eq!(lines[2]["name"], "bravo");
+    assert_eq!(lines[2]["outcome"], "ok");
+    assert_eq!(lines[2]["value"], "here");
+    assert_eq!(
+        keys(&lines[2]["params"]),
+        ["direction", "network", "addr", "kind", "thread", "re"]
+    );
+    assert_eq!(lines[2]["params"]["kind"], "msg");
+    assert_eq!(lines[2]["params"]["network"], "world");
 }
 
 #[test]
@@ -321,7 +341,7 @@ fn a_program_that_requires_a_network_attaches_no_agent_without_one() {
     // a name no other program has, so its place under abai's home is empty
     let name = format!("abai-test-needs-net-{}", std::process::id());
     let linked = || Linked {
-        front: Box::new(|_, _, _| Ok(Box::new(Scripted(Script::default())))),
+        front: Box::new(|_, _, _, _| Ok(Box::new(Scripted(Script::default())))),
         channel: Box::new(|| None),
         options: Options::default(),
         home: None,
@@ -352,7 +372,7 @@ fn a_program_that_requires_a_network_attaches_no_agent_without_one() {
     let app = Abaigram::with_env(&optional, &none)
         .unwrap()
         .with_harness(Box::new(Linked {
-            front: Box::new(move |_, _, _| Ok(Box::new(Scripted(front_script.clone())))),
+            front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(front_script.clone())))),
             ..linked()
         }));
     assert!(app.attach(), "{:?}", app.attach_error());

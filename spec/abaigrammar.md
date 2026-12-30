@@ -395,6 +395,25 @@ Common rules:
   schema field may be written as a bare type name when the defaults
   suffice, such as `job_id: string`, or as an object with `type` and
   `max`, such as `error: { type: string, max: 512 }`.
+- Pictures. A value larger than the region carries, a picture, travels
+  as a file. A `string` may be marked `picture: true`: its value is then
+  the absolute path of a picture file the program wrote; an empty or
+  absent value means there is no picture. The mark is allowed in
+  the four places the program gives the agent a value: a `read` cell, and
+  a top-level field of an event's `payload`, a capability's `result` and
+  a decision's `context`. It is not allowed on a knob, in a capability's
+  `params`, in a decision's `answer`, or inside an object or a list. A
+  harness may show a marked picture to the model, at the moment the value
+  reaches the agent: with the result of the call that returned it, with
+  a read that names the cell, with the wake of the event or the decision.
+  A harness that shows no pictures gives the agent the path alone. One
+  that shows pictures and cannot show this one says why; the act the
+  value came with is not an error for it. The mark changes nothing in
+  the region or in a cost bound: the value is a string like any other.
+  The program writes the file whole before it gives the path (under
+  another name, then renamed) and keeps it while the agent may still
+  read it. Whether a harness shows pictures, and which formats and sizes,
+  is the instantiation's (section 14).
 - The region. The stub sets up the region at startup. In turns and thread
   modes it is ordinary process memory and costs nothing to set up. In
   sidecar mode it is a shared memory segment the stub maps at startup; the
@@ -422,7 +441,9 @@ Program to agent. Push. Asynchronous.
 
 Declaration: `name`, `payload` schema, `doc`, `wakes` (`always`, `never`,
 or a condition on the payload; default `never`), `large` (default
-`false`).
+`false`). A top-level string field of the payload may be marked
+`picture` (section 5); the picture is shown when the event wakes the
+agent.
 
 Semantics:
 
@@ -480,7 +501,9 @@ Declaration: `name`, `type`, `access` (`read` or `readwrite`), `doc`,
 `default` (required for `readwrite`), optional `range` or `enum`, optional
 `cadence` hint in milliseconds, and for `readwrite` cells a `policy`
 (`auto` by default, or `confirm`) and, for sized knobs, a delivery
-`timeout` (default 30 seconds).
+`timeout` (default 30 seconds). A `read` cell of type `string` may be
+marked `picture` (section 5); the picture is shown when the agent reads
+the cell by name.
 
 Semantics:
 
@@ -541,7 +564,9 @@ named.
 
 Agent to program. Call. Returns a result.
 
-Declaration: `name`, `params` schema, `result` schema, `doc`, `effect`
+Declaration: `name`, `params` schema, `result` schema (a top-level
+string field of which may be marked `picture`, section 5; the picture is
+shown with the result), `doc`, `effect`
 (`read` or `mutate`), `dispatch` (`immediate` or `safepoint`), `timeout`
 (default 30 seconds), `policy` (`auto`, `confirm`, `forbid`), and an
 optional `example` of valid parameters, which is what the active null
@@ -588,7 +613,9 @@ Program to agent. Synchronous. The program blocks.
 Declaration: `name`, `context` schema, either `options` (an enum of
 choices) or `answer` (a schema), `default` (required), `timeout`
 (required), `doc`, `policy`. A manifest with a decision or a turn that
-lacks a timeout does not validate.
+lacks a timeout does not validate. A top-level string field of the
+context may be marked `picture` (section 5); the picture is shown with
+the question.
 
 Semantics:
 
@@ -910,6 +937,24 @@ turns:
   - name: end_of_batch
     timeout: 30s
     doc: After each batch completes. The agent may tune worker.count.
+```
+
+A picture is declared by its mark (section 5), on a cell or on a field:
+
+```yaml
+cells:
+  - name: frame.last
+    type: string
+    max: 512
+    access: read
+    picture: true
+    doc: The last frame rendered, as a PNG file.
+capabilities:
+  - name: capture
+    params: {}
+    result: { shot: { type: string, max: 512, picture: true } }
+    effect: read
+    doc: Capture the window as it is now.
 ```
 
 A program may also register declarations dynamically at runtime, for
@@ -1275,6 +1320,8 @@ an agent drives from outside, are subcommands only.
   handlers.
 - Whether a language's stub is native or a binding over a shared core.
 - Which model providers the harness supports, and whether one is bundled.
+- Whether the harness shows the model a value marked `picture`, and
+  which formats, sizes and how many it shows (section 5).
 - The terminal interface of `session`.
 - Packaging and distribution of the harness binary, beyond what section
   4.6 fixes: the harness that updates a program is the one in its package.

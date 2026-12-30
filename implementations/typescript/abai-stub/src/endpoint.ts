@@ -792,7 +792,14 @@ export class Endpoint {
 			connection.claimTimeoutMs === undefined ? remaining : Math.min(remaining, connection.claimTimeoutMs);
 		let text: string;
 		try {
-			text = line({ type: "hook", id: request.id, hook: request.name, timeoutMs, payload: request.context });
+			text = line({
+				type: "hook",
+				id: request.id,
+				hook: request.name,
+				timeoutMs,
+				payload: request.context,
+				...(request.content === undefined ? {} : { content: request.content }),
+			});
 		} catch (error) {
 			// the context cannot cross: the claimant is told, and the program goes on with the default
 			const message = `payload could not be serialized: ${errorMessage(error)}`;

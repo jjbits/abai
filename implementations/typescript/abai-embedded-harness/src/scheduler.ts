@@ -28,6 +28,8 @@ export const MAX_DELIVERY_LINES = 40;
 export const RING_CAPACITY = 2000;
 /** The budget window (grammar: wakes per period). */
 export const BUDGET_WINDOW_MS = 60_000;
+/** The token budget's window (grammar: model tokens per period). */
+export const TOKEN_WINDOW_MS = 3_600_000;
 export const MIN_WATCH_CADENCE_MS = 100;
 export const DEFAULT_WATCH_CADENCE_MS = 1000;
 export const CONNECT_TIMEOUT_MS = 2000;
@@ -188,6 +190,10 @@ export class WakeScheduler {
 	private deliveries: number[] = [];
 	private lastCount = 0;
 	private budgetPerMinute: number | undefined;
+	/** The most model tokens in any hour (section 5.6); undefined holds nothing back. */
+	private tokensPerHour: number | undefined;
+	/** The tokens the model used in the last hour, oldest first. */
+	private spends: Array<{ at: number; tokens: number }> = [];
 	private readonly now: () => number;
 
 	constructor(budgetPerMinute: number | undefined, now: () => number = Date.now) {
@@ -201,6 +207,36 @@ export class WakeScheduler {
 
 	set budget(value: number | undefined) {
 		this.budgetPerMinute = value;
+	}
+
+	get tokenBudget(): number | undefined {
+		return this.tokensPerHour;
+	}
+
+	set tokenBudget(value: number | undefined) {
+		this.tokensPerHour = value;
+	}
+
+	/** Record the tokens a model answer used. */
+	spent(tokens: number, now = this.now()): void {
+		if (!(tokens > 0)) return;
+		// pruned here too: with no token budget declared nothing else reads the window
+		this.spends = this.spends.filter((spend) => now - spend.at < TOKEN_WINDOW_MS);
+		this.spends.push({ at: now, tokens });
+	}
+
+	/** Tokens used in the current window. */
+	tokensUsed(now = this.now()): number {
+		this.spends = this.spends.filter((spend) => now - spend.at < TOKEN_WINDOW_MS);
+		return this.spends.reduce((sum, spend) => sum + spend.tokens, 0);
+	}
+
+	private tokensAllowed(now: number): boolean {
+		return this.tokensPerHour === undefined || this.tokensUsed(now) < this.tokensPerHour;
+	}
+
+	private wakesAllowed(now: number): boolean {
+		return this.budgetPerMinute === undefined || this.used(now) < this.budgetPerMinute;
 	}
 
 	get pendingNotes(): number {
@@ -222,14 +258,39 @@ export class WakeScheduler {
 		return this.deliveries.length;
 	}
 
+	/** Whether the budget admits a delivery: the wakes of the last minute and the tokens of the last hour. */
 	allowed(now = this.now()): boolean {
-		return this.budgetPerMinute === undefined || this.used(now) < this.budgetPerMinute;
+		return this.wakesAllowed(now) && this.tokensAllowed(now);
 	}
 
-	/** Milliseconds until the budget window admits a delivery; undefined when it does now or nothing waits. */
+	/**
+	 * Milliseconds until the budget admits a delivery; undefined when it does now, and
+	 * undefined when it never will (a limit that is not above zero).
+	 */
 	nextAllowedIn(now = this.now()): number | undefined {
-		if (this.allowed(now) || this.deliveries.length === 0) return undefined;
-		return Math.max(0, this.deliveries[0] + BUDGET_WINDOW_MS - now);
+		if (this.allowed(now)) return undefined;
+		let wait = 0;
+		if (!this.wakesAllowed(now)) {
+			if (!((this.budgetPerMinute as number) > 0) || this.deliveries.length === 0) return undefined;
+			wait = Math.max(wait, (this.deliveries[0] as number) + BUDGET_WINDOW_MS - now);
+		}
+		if (!this.tokensAllowed(now)) {
+			const limit = this.tokensPerHour as number;
+			if (!(limit > 0)) return undefined;
+			// the oldest answers leave the window one by one, until what is left is under the budget
+			let left = this.spends.reduce((sum, spend) => sum + spend.tokens, 0);
+			let frees: number | undefined;
+			for (const spend of this.spends) {
+				left -= spend.tokens;
+				if (left < limit) {
+					frees = spend.at + TOKEN_WINDOW_MS - now;
+					break;
+				}
+			}
+			if (frees === undefined) return undefined;
+			wait = Math.max(wait, frees);
+		}
+		return Math.max(0, wait);
 	}
 
 	hasDecision(): boolean {

@@ -1,0 +1,16 @@
+[package]
+name = "cross-twin"
+description = "The Rust twin of the cross-check: the same declarations as the TypeScript twin, run by implementations/cross-check."
+publish = false
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+abai-harness = { path = "../abai-harness" }
+abai-stub = { path = "../abai-stub" }
+serde_json = "1"
+
+[lints]
+workspace = true

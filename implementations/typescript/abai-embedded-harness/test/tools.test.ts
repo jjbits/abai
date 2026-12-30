@@ -3,7 +3,7 @@
 import { describe, expect, test } from "vitest";
 import { Harness } from "../src/harness.ts";
 import { defaultOptions } from "../src/options.ts";
-import { HARNESS_TOOLS, type ToolFront } from "../src/tools.ts";
+import { asDeclared, HARNESS_TOOLS, type ToolFront } from "../src/tools.ts";
 
 const tool = (name: string) => {
 	const spec = HARNESS_TOOLS.find((t) => t.name === name);
@@ -45,5 +45,71 @@ describe("abai_lifecycle's consent", () => {
 		await expect(tool("abai_lifecycle").run(harness, { op: "stop", reason: "r" }, agreeing)).rejects.toThrow(
 			/not attached/,
 		);
+	});
+});
+
+describe("a knob's value written as text", () => {
+	// the same cases as the Rust harness's `as_declared`: the two read text the same way
+	test("is read as the knob's declared type, and left alone when it does not read as one", () => {
+		expect(asDeclared("int", "7")).toBe(7);
+		expect(asDeclared("int", "-12")).toBe(-12);
+		expect(asDeclared("int", "9007199254740991")).toBe(9007199254740991);
+		expect(asDeclared("int", "007")).toBe(7);
+		for (const left of [
+			"",
+			"-",
+			"7.0",
+			"+7",
+			" 7",
+			"7 ",
+			"0x7",
+			"seven",
+			"9007199254740992",
+			"1e3",
+			"--1",
+			"7\n",
+			"７",
+		]) {
+			expect(asDeclared("int", left)).toBe(left);
+		}
+		expect(asDeclared("float", "0.5")).toBe(0.5);
+		expect(asDeclared("float", "-.5")).toBe(-0.5);
+		expect(asDeclared("float", "5.")).toBe(5);
+		expect(asDeclared("float", "7")).toBe(7);
+		expect(asDeclared("float", "1.e5")).toBe(100000);
+		expect(asDeclared("float", "1E+5")).toBe(100000);
+		expect(asDeclared("float", "1.5e3")).toBe(1500);
+		expect(asDeclared("float", "2E-2")).toBe(0.02);
+		for (const left of [
+			"",
+			".",
+			"-",
+			"1e",
+			"e5",
+			"+1",
+			"1.2.3",
+			"inf",
+			"NaN",
+			"1e999",
+			"0x1p3",
+			"1 ",
+			"1e-",
+			"1e+",
+			"--1",
+			"1e5e5",
+			"1e+-5",
+			"-.e5",
+		]) {
+			expect(asDeclared("float", left)).toBe(left);
+		}
+		expect(asDeclared("bool", "true")).toBe(true);
+		expect(asDeclared("bool", "false")).toBe(false);
+		expect(asDeclared("bool", "True")).toBe("True");
+		expect(asDeclared("bool", "1")).toBe("1");
+		// text stays text for a knob of text, and what is not text is not touched
+		expect(asDeclared("string", "7")).toBe("7");
+		expect(asDeclared("enum", "true")).toBe("true");
+		expect(asDeclared("int", 7.5)).toBe(7.5);
+		expect(asDeclared(undefined, "7")).toBe("7");
 	});
 });

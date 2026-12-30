@@ -82,6 +82,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "cross-twin"
+version = "0.1.0"
+dependencies = [
+ "abai-harness",
+ "abai-stub",
+ "serde_json",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

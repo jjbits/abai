@@ -53,6 +53,7 @@ export class DirectTransport implements StubTransport {
 					name: request.name,
 					context: request.context,
 					deadline: request.deadline,
+					content: request.content,
 				}),
 			),
 			binding.on("decision_timeout", (id, name) => this.notify("decision_timeout", id, name)),

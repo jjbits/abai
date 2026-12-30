@@ -13,7 +13,7 @@ import {
 	PROTOCOL_VERSION,
 	writeDescriptor,
 } from "@abaigram/abai-stub";
-import { afterEach, describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test, vi } from "vitest";
 import { Harness } from "../src/harness.ts";
 import { defaultOptions } from "../src/options.ts";
 import { TransportCallError, type TransportDecision, type TransportEvent } from "../src/transport.ts";
@@ -120,12 +120,15 @@ async function waitFor<T>(get: () => T | undefined | false, what = "the conditio
 	throw new Error(`timed out waiting for ${what}`);
 }
 
-function fakeEndpoint(): Promise<Fake> {
+function fakeEndpoint(declare: Partial<AbaigramOptions> = {}): Promise<Fake> {
 	const dir = mkdtempSync(join(tmpdir(), "ts-"));
 	dirs.push(dir);
 	const runDir = join(dir, "run");
 	const socketPath = join(dir, "p.sock");
-	const manifest = createAbaigram(declarations(), { env: { ABAI_HARNESS: "off" }, root: dir }).manifest;
+	const manifest = createAbaigram(
+		{ ...declarations(), ...declare },
+		{ env: { ABAI_HARNESS: "off" }, root: dir },
+	).manifest;
 	const lines: Line[] = [];
 	const waiters: Array<{ predicate: (line: Line) => boolean; resolve: (line: Line) => void }> = [];
 	const claims = new Set<string>();
@@ -781,7 +784,93 @@ describe("SocketTransport over wire v1", () => {
 				.last(5)
 				.map((l) => l.text)
 				.join("\n"),
-		).toContain("wake budget is spent");
+		).toContain("attention budget is spent");
+		harness.shutdown("done");
+	});
+
+	test("a hook's content reaches the decision; a hook without it carries none", async () => {
+		const fake = await fakeEndpoint();
+		const transport = await SocketTransport.connect(fake.socketPath);
+		const decisions: TransportDecision[] = [];
+		transport.on("decision", (d) => decisions.push(d));
+		transport.start();
+		await transport.claim(["on_backlog"], 5000);
+		fake.push({
+			type: "hook",
+			id: "h1",
+			hook: "on_backlog",
+			timeoutMs: 30_000,
+			payload: { depth: 9, workers: 2 },
+			content: "Scale up only when the batch is large.\n",
+		});
+		fake.push({ type: "hook", id: "h2", hook: "on_backlog", timeoutMs: 30_000, payload: { depth: 1, workers: 2 } });
+		await waitFor(() => decisions.length === 2, "the two decisions");
+		expect(decisions[0]).toMatchObject({ id: "h1", content: "Scale up only when the batch is large.\n" });
+		expect(decisions[1].id).toBe("h2");
+		expect(decisions[1].content).toBeUndefined();
+		transport.close("done");
+	});
+
+	test("beyond the token budget an event wake is held and a turn is returned at once with cause budget", async () => {
+		const fake = await fakeEndpoint({ attention: { budget: { tokens_per_hour: 100 } } });
+		fake.extensions = ["turns"];
+		const transport = await SocketTransport.connect(fake.socketPath);
+		const harness = new Harness(defaultOptions("session"));
+		await harness.attach(transport);
+		harness.noteTokens(100);
+		expect(harness.status().budget).toMatchObject({ tokensPerHour: 100, tokensUsed: 100 });
+		// the event is noted but not delivered while the hour's tokens are spent
+		fake.event("job.failed", { job_id: "j1" });
+		expect(await harness.nextDelivery(200)).toBeUndefined();
+		expect(harness.status().wakesPending).toBe(1);
+		fake.push({ type: "turn", id: "t9", name: "end_of_batch", timeoutMs: 30_000 });
+		expect(await fake.next((l) => l.type === "turn_end")).toEqual({ type: "turn_end", id: "t9", cause: "budget" });
+		expect(harness.pendingTurnList()).toEqual([]);
+		harness.shutdown("done");
+	});
+
+	test("a wake noted before an answer spends the token budget is delivered when the hour frees", async () => {
+		const fake = await fakeEndpoint({ attention: { budget: { tokens_per_hour: 100 } } });
+		const transport = await SocketTransport.connect(fake.socketPath);
+		let clock = 1_000_000;
+		const harness = new Harness(defaultOptions("session"), { now: () => clock });
+		await harness.attach(transport);
+		harness.noteTokens(90);
+		fake.event("job.failed", { job_id: "j1" });
+		await waitFor(() => harness.status().wakesPending === 1, "the noted wake");
+		let woken = 0;
+		harness.onWake = () => {
+			woken += 1;
+		};
+		vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+		try {
+			// the answer that was running ends: the hour is now over the budget, with the wake still pending
+			harness.noteTokens(20);
+			expect(harness.takeDelivery()).toBeUndefined();
+			clock += 3_600_001;
+			vi.advanceTimersByTime(3_600_002);
+		} finally {
+			vi.useRealTimers();
+		}
+		expect(woken).toBe(1);
+		expect(harness.takeDelivery()?.text).toContain("job.failed");
+		harness.shutdown("done");
+	});
+
+	test("a budget of zero holds wakes back and arms no timer", async () => {
+		const fake = await fakeEndpoint({ attention: { budget: { wakes_per_minute: 0 } } });
+		const transport = await SocketTransport.connect(fake.socketPath);
+		const harness = new Harness(defaultOptions("session"));
+		await harness.attach(transport);
+		let woken = 0;
+		fake.event("job.failed", { job_id: "j1" });
+		await waitFor(() => harness.status().wakesPending === 1, "the noted wake");
+		harness.onWake = () => {
+			woken += 1;
+		};
+		await new Promise((done) => setTimeout(done, 50));
+		expect(woken).toBe(0);
+		expect(harness.takeDelivery()).toBeUndefined();
 		harness.shutdown("done");
 	});
 

@@ -18,6 +18,10 @@ pub struct Io<'a> {
     pub env: &'a dyn Fn(&str) -> Option<String>,
     /// Reads one line from the user, without its newline; None at end of input.
     pub read_line: &'a mut dyn FnMut() -> Option<String>,
+    /// Whether `read_line` reads the process's own terminal (standard input
+    /// is a terminal): a secret is then asked for with a prompt and read
+    /// without echo. False for any other input, such as a pipe or a test's lines.
+    pub input_is_terminal: bool,
 }
 
 impl fmt::Debug for Io<'_> {
@@ -84,6 +88,7 @@ pub fn config_stdio(args: &[String], program: Option<&str>) -> i32 {
         err: &mut err,
         env: &env,
         read_line: &mut read_line,
+        input_is_terminal: std::io::IsTerminal::is_terminal(&std::io::stdin()),
     };
     match args.split_first() {
         Some((first, rest)) if first == "net" => run_config_net(rest, &mut io, program, None),
@@ -296,10 +301,11 @@ fn set(home: &Path, words: &[&str], io: &mut Io<'_>) -> Result<(), Failure> {
             if !is_provider_id(provider) {
                 return Err(usage(format!("not a provider id: {provider}")));
             }
-            line(io.err, "(the key is shown as you type)");
-            let _ = write!(io.err, "key for {provider}: ");
-            let _ = io.err.flush();
-            let key = (io.read_line)().unwrap_or_default();
+            #[cfg(not(unix))]
+            if io.input_is_terminal {
+                line(io.err, "(the key is shown as you type)");
+            }
+            let key = read_secret(io, &format!("key for {provider}: "))?;
             store_key(home, provider, &key, io.out)
         }
         ["key", provider, key] => {
@@ -349,6 +355,77 @@ fn set(home: &Path, words: &[&str], io: &mut Io<'_>) -> Result<(), Failure> {
             _ => Err(usage(format!("cannot set {what}"))),
         },
     }
+}
+
+/// One secret line from the user, trimmed; empty at end of input. When the
+/// input is the terminal, `prompt` is written to err and the line is read
+/// with the terminal's echo off (on Unix), then a newline is written to err.
+/// Any other input is read without a prompt: its first line.
+fn read_secret(io: &mut Io<'_>, prompt: &str) -> Result<String, Failure> {
+    if !io.input_is_terminal {
+        return Ok((io.read_line)()
+            .map(|text| text.trim().to_string())
+            .unwrap_or_default());
+    }
+    #[cfg(unix)]
+    let echo_off = EchoOff::on_stdin().map_err(|error| {
+        failed(format!(
+            "the terminal's echo could not be turned off: {error}"
+        ))
+    })?;
+    let _ = write!(io.err, "{prompt}");
+    let _ = io.err.flush();
+    let text = (io.read_line)();
+    #[cfg(unix)]
+    drop(echo_off);
+    // the typed newline was not echoed (on Unix), so end the prompt's line
+    #[cfg(unix)]
+    let _ = writeln!(io.err);
+    Ok(text.map(|text| text.trim().to_string()).unwrap_or_default())
+}
+
+/// The terminal on standard input with its echo off; dropping it restores
+/// the settings it found, on every path out, a panic's included.
+#[cfg(unix)]
+struct EchoOff {
+    saved: libc::termios,
+}
+
+#[cfg(unix)]
+impl EchoOff {
+    fn on_stdin() -> std::io::Result<Self> {
+        // SAFETY: termios is plain data, all zeroes is a valid value, and
+        // tcgetattr writes only into the struct it is given.
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut saved) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let quiet = without_echo(saved);
+        // SAFETY: tcsetattr reads only the struct it is given.
+        // TCSAFLUSH: what was typed before the prompt was echoed on screen, and is not taken as the secret
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &quiet) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(EchoOff { saved })
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        // SAFETY: tcsetattr reads only the struct it is given.
+        unsafe {
+            libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+        }
+    }
+}
+
+/// `termios` with echo off and every other setting as it was; the line is
+/// still read whole and editable (`ICANON` stays).
+#[cfg(unix)]
+fn without_echo(mut termios: libc::termios) -> libc::termios {
+    termios.c_lflag &= !libc::ECHO;
+    termios
 }
 
 fn store_key(home: &Path, provider: &str, key: &str, out: &mut dyn Write) -> Result<(), Failure> {
@@ -408,25 +485,25 @@ fn check(name: &str, status: CheckStatus, detail: impl Into<String>) -> DoctorCh
 /// The online half of `doctor`: is a model configured, and does its provider answer.
 pub fn doctor_online(env: &dyn Fn(&str) -> Option<String>) -> Vec<DoctorCheck> {
     let Some(home) = config::home(env) else {
-        return vec![check("model", CheckStatus::Fail, NO_HOME)];
+        return vec![check("online", CheckStatus::Fail, NO_HOME)];
     };
     let config = match config::load_config(&home) {
         Ok(config) => config,
-        Err(error) => return vec![check("model", CheckStatus::Fail, error)],
+        Err(error) => return vec![check("online", CheckStatus::Fail, error)],
     };
     let model = match resolve(&home, &config, env) {
         Ok(model) => model,
-        Err(error) => return vec![check("model", CheckStatus::Fail, error)],
+        Err(error) => return vec![check("online", CheckStatus::Fail, error)],
     };
     let configured = check(
-        "model",
+        "online",
         CheckStatus::Ok,
         format!("{} is configured", model.name()),
     );
     let reachable = match model.probe() {
-        Ok(detail) => check("model.reachable", CheckStatus::Ok, detail),
+        Ok(detail) => check("reachable", CheckStatus::Ok, detail),
         Err(ModelError::Unreachable(why)) => check(
-            "model.reachable",
+            "reachable",
             CheckStatus::Fail,
             format!("the provider could not be reached: {why}"),
         ),
@@ -434,7 +511,7 @@ pub fn doctor_online(env: &dyn Fn(&str) -> Option<String>) -> Vec<DoctorCheck> {
             status: status @ (401 | 403),
             message,
         }) => check(
-            "model.reachable",
+            "reachable",
             CheckStatus::Fail,
             format!("the provider refused the key ({status}): {message}"),
         ),
@@ -442,11 +519,11 @@ pub fn doctor_online(env: &dyn Fn(&str) -> Option<String>) -> Vec<DoctorCheck> {
             status: status @ (404 | 405),
             ..
         }) => check(
-            "model.reachable",
+            "reachable",
             CheckStatus::Skip,
             format!("the provider has no model list to ask ({status})"),
         ),
-        Err(other) => check("model.reachable", CheckStatus::Fail, other.to_string()),
+        Err(other) => check("reachable", CheckStatus::Fail, other.to_string()),
     };
     vec![configured, reachable]
 }
@@ -574,7 +651,7 @@ mod network {
             Some("join") => {
                 let token = match flag(rest, "--token") {
                     None | Some("") => return Err(usage("net join takes: --token <blob|->")),
-                    Some("-") => read_token(io),
+                    Some("-") => super::read_secret(io, "Invite token: ")?,
                     Some(token) => token.to_string(),
                 };
                 if token.is_empty() {
@@ -655,15 +732,6 @@ mod network {
             }
             Some(other) => Err(usage(format!("unknown net subcommand {other}"))),
         }
-    }
-
-    /// The invite token from the user: one line, trimmed; empty at end of input.
-    fn read_token(io: &mut Io<'_>) -> String {
-        let _ = write!(io.err, "Invite token: ");
-        let _ = io.err.flush();
-        (io.read_line)()
-            .map(|token| token.trim().to_string())
-            .unwrap_or_default()
     }
 
     /// Run one operation against the directory's daemon, started when none
@@ -895,6 +963,7 @@ mod tests {
                 err: &mut err,
                 env,
                 read_line: &mut read_line,
+                input_is_terminal: false,
             };
             verb(&mut io)
         };
@@ -1081,10 +1150,8 @@ mod tests {
         );
         assert_eq!(result.code, 0, "{}", result.err);
         assert_eq!(result.out, "openai: key stored\n");
-        assert_eq!(
-            result.err,
-            "(the key is shown as you type)\nkey for openai: "
-        );
+        // not a terminal: no prompt, nothing written of the key
+        assert_eq!(result.err, "");
         assert_eq!(
             config::api_key(&home, "openai").unwrap(),
             Some("sk-read".to_string())
@@ -1120,13 +1187,55 @@ mod tests {
         let result = run(&home, &["set", "key", "openai"]);
         assert_eq!(result.code, 1);
         assert_eq!(result.out, "");
-        let asked = "(the key is shown as you type)\nkey for openai: ";
-        assert_eq!(result.err, format!("{asked}config: no key given\n"));
+        assert_eq!(result.err, "config: no key given\n");
         let result = run_with(&home, &["set", "key", "openai"], vec!["   ".to_string()]);
         assert_eq!(result.code, 1);
-        assert_eq!(result.err, format!("{asked}config: no key given\n"));
+        assert_eq!(result.err, "config: no key given\n");
+        let result = run_with(&home, &["set", "key", "openai"], vec![String::new()]);
+        assert_eq!(result.code, 1);
+        assert_eq!(result.out, "");
+        assert_eq!(result.err, "config: no key given\n");
         assert_eq!(config::api_key(&home, "openai").unwrap(), None);
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn set_key_from_two_lines_stores_the_first_and_leaves_the_second() {
+        let home = scratch("key-two");
+        let home_text = home.display().to_string();
+        let env = move |name: &str| (name == "ABAI_HOME").then(|| home_text.clone());
+        // lines are taken from the end: "sk-first" is the first line
+        let mut input = vec!["sk-second".to_string(), "sk-first".to_string()];
+        let result = run_env(&env, &["set", "key", "openai"], &mut input);
+        assert_eq!(result.code, 0, "{}", result.err);
+        assert_eq!(result.out, "openai: key stored\n");
+        assert_eq!(result.err, "");
+        assert_eq!(
+            config::api_key(&home, "openai").unwrap(),
+            Some("sk-first".to_string())
+        );
+        assert_eq!(input, vec!["sk-second".to_string()]);
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn without_echo_clears_echo_only() {
+        // SAFETY: termios is plain data; all zeroes is a valid value.
+        let mut termios: libc::termios = unsafe { std::mem::zeroed() };
+        let others = libc::ICANON | libc::ISIG | libc::IEXTEN | libc::ECHONL | libc::ECHOE;
+        termios.c_lflag = others | libc::ECHO;
+        termios.c_iflag = libc::ICRNL;
+        termios.c_oflag = libc::OPOST;
+        let quiet = without_echo(termios);
+        assert_eq!(quiet.c_lflag & libc::ECHO, 0);
+        assert_eq!(quiet.c_lflag, others);
+        assert_ne!(quiet.c_lflag & libc::ICANON, 0);
+        assert_eq!(quiet.c_iflag, termios.c_iflag);
+        assert_eq!(quiet.c_oflag, termios.c_oflag);
+        assert_eq!(quiet.c_cflag, termios.c_cflag);
+        termios.c_lflag = others;
+        assert_eq!(without_echo(termios).c_lflag, others);
     }
 
     #[test]
@@ -1249,15 +1358,15 @@ mod tests {
     }
 
     #[test]
-    fn doctor_with_nothing_configured_fails_the_model_check() {
+    fn doctor_with_nothing_configured_fails_the_online_check() {
         let home = scratch("doctor-empty");
         let checks = doctor_online(&env_for(&home));
         assert_eq!(checks.len(), 1);
-        assert_eq!(checks[0].name, "model");
+        assert_eq!(checks[0].name, "online");
         assert_eq!(checks[0].status, CheckStatus::Fail);
         assert!(checks[0].detail.starts_with("no model is configured"));
         let checks = doctor_online(&|_: &str| None);
-        assert_eq!(checks, vec![check("model", CheckStatus::Fail, NO_HOME)]);
+        assert_eq!(checks, vec![check("online", CheckStatus::Fail, NO_HOME)]);
         let _ = std::fs::remove_dir_all(&home);
     }
 
@@ -1280,9 +1389,9 @@ mod tests {
         assert_eq!(checks.len(), 2, "{checks:?}");
         assert_eq!(
             checks[0],
-            check("model", CheckStatus::Ok, "local m1 is configured")
+            check("online", CheckStatus::Ok, "local m1 is configured")
         );
-        assert_eq!(checks[1].name, "model.reachable");
+        assert_eq!(checks[1].name, "reachable");
         assert_eq!(checks[1].status, CheckStatus::Ok, "{}", checks[1].detail);
         let requests = fake.requests();
         assert_eq!(requests.len(), 1);
@@ -1304,7 +1413,7 @@ mod tests {
         assert_eq!(
             checks[1],
             check(
-                "model.reachable",
+                "reachable",
                 CheckStatus::Fail,
                 "the provider refused the key (401): bad key"
             )
@@ -1323,7 +1432,7 @@ mod tests {
         configure_local(&home, &format!("http://127.0.0.1:{port}"));
         let checks = doctor_online(&env_for(&home));
         assert_eq!(checks.len(), 2, "{checks:?}");
-        assert_eq!(checks[1].name, "model.reachable");
+        assert_eq!(checks[1].name, "reachable");
         assert_eq!(checks[1].status, CheckStatus::Fail);
         assert!(
             checks[1]
@@ -1643,7 +1752,8 @@ mod tests {
                 "{}",
                 joined.out
             );
-            assert_eq!(joined.err, "Invite token: ");
+            // from a pipe: no prompt
+            assert_eq!(joined.err, "");
             assert!(!joined.out.contains(&token));
             let on_b = AiipClient::new(dir_b.join("aiipd.sock"));
             let names: Vec<String> = on_b
@@ -1775,6 +1885,19 @@ mod tests {
                 "net join takes: --token <blob|->",
             );
             usage_of(&["join", "--token", "-"], Vec::new(), "no token given");
+            let piped = run_net(
+                &env,
+                &["join", "--token", "-"],
+                Some("netty"),
+                Some(no_spawn.clone()),
+                Vec::new(),
+            );
+            assert!(!piped.err.contains("Invite token"), "{}", piped.err);
+            assert!(
+                piped.err.starts_with("config: no token given\n"),
+                "{}",
+                piped.err
+            );
             usage_of(
                 &["join", "--token", "-"],
                 vec!["  ".to_string()],
@@ -1808,7 +1931,7 @@ mod tests {
             assert!(
                 refused
                     .err
-                    .starts_with("Invite token: config net: the aiip binary could not be started"),
+                    .starts_with("config net: the aiip binary could not be started"),
                 "{}",
                 refused.err
             );

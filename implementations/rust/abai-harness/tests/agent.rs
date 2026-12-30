@@ -10,9 +10,10 @@ use std::time::Duration;
 use abai_harness::agent::{Agent, anthropic_reply};
 use abai_harness::core::{Options, UserChannel};
 use abai_harness::embedded::Linked;
-use abai_harness::model::Timing;
 use abai_harness::model::anthropic::Anthropic;
 use abai_harness::model::fake::{Answer, FakeProvider};
+use abai_harness::model::openai::OpenAiCompatible;
+use abai_harness::model::{Model, Timing};
 use abai_stub::app::{Abaigram, Answer as Decided};
 use abai_stub::declare::{Capability, Cell, Decision, Declarations, Turn};
 use abai_stub::manifest::{Field, Mode, Schema};
@@ -64,6 +65,11 @@ fn timing() -> Timing {
 }
 
 fn fixture_at(label: &str, answers: Vec<Answer>, url: Option<String>) -> Fixture {
+    fixture_with(label, answers, url, false)
+}
+
+/// `openai`: the model is an OpenAI-compatible one, not Anthropic's.
+fn fixture_with(label: &str, answers: Vec<Answer>, url: Option<String>, openai: bool) -> Fixture {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let dir = std::env::temp_dir().join(format!(
         "abai-agent-{label}-{}-{}",
@@ -124,13 +130,26 @@ fn fixture_at(label: &str, answers: Vec<Answer>, url: Option<String>) -> Fixture
     let user = User::default();
     let channel_user = user.clone();
     let linked = Linked {
-        front: Box::new(move |manifest, content, mode| {
-            let model = Anthropic::new(&base, "sk-test", "claude-haiku-5-5", timing(), false);
+        front: Box::new(move |manifest, content, mode, options| {
+            let model: Box<dyn Model> = if openai {
+                Box::new(OpenAiCompatible::new(
+                    "local",
+                    &base,
+                    Some(""),
+                    "m",
+                    timing(),
+                ))
+            } else {
+                Box::new(Anthropic::new(
+                    &base,
+                    "sk-test",
+                    "claude-haiku-5-5",
+                    timing(),
+                    false,
+                ))
+            };
             Ok(Box::new(Agent::new(
-                Box::new(model),
-                manifest,
-                content,
-                mode,
+                model, manifest, content, mode, options,
             )))
         }),
         channel: Box::new(move || Some(Box::new(channel_user.clone()) as Box<dyn UserChannel>)),
@@ -320,10 +339,10 @@ fn a_decision_is_answered_through_the_tool_and_a_confirm_is_put_to_the_user() {
     assert_eq!(
         audit(&f),
         [
-            "decision on_limit ok",
+            "decision on_limit agent",
             "decision on_limit default",
-            "call reset denied",
-            "call reset ok",
+            "capability reset error",
+            "capability reset ok",
             "turn each_lap ok",
         ]
     );
@@ -359,6 +378,29 @@ fn a_provider_that_refuses_the_key_at_first_contact_detaches_too() {
     assert!(f.app.attach());
     assert!(!f.app.turn("each_lap").unwrap().give());
     assert!(!f.app.region().attached());
+}
+
+#[test]
+fn a_providers_failure_inside_the_first_answer_ends_that_step_and_the_harness_stays() {
+    let f = fixture_with(
+        "failed",
+        vec![
+            Answer::ok(json!({"choices": [{"finish_reason": "error"}]})),
+            Answer::ok(json!({"choices": [
+                {"finish_reason": "stop", "message": {"content": "Back again."}}
+            ]})),
+        ],
+        None,
+        true,
+    );
+    assert!(f.app.attach());
+    let lap = f.app.turn("each_lap").unwrap();
+    assert!(lap.give());
+    assert!(f.app.region().attached());
+    assert!(lap.give());
+    let said = f.user.said.lock().unwrap().clone();
+    assert!(said[0].contains("failed while answering"), "{said:?}");
+    assert_eq!(said[1], "Back again.");
 }
 
 #[test]
@@ -548,13 +590,14 @@ fn a_session_is_the_persons_loop_until_they_end_it() {
 fn a_session_with_nobody_to_talk_to_fails_and_says_why() {
     let f = fixture("nobody", vec![]);
     let alone = Linked {
-        front: Box::new(|manifest, content, mode| {
+        front: Box::new(|manifest, content, mode, options| {
             let model = Anthropic::new("http://127.0.0.1:1", "k", "m", timing(), false);
             Ok(Box::new(Agent::new(
                 Box::new(model),
                 manifest,
                 content,
                 mode,
+                options,
             )))
         }),
         channel: Box::new(|| None),

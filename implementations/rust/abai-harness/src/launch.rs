@@ -11,7 +11,7 @@ use std::os::unix::net::UnixStream;
 use std::os::unix::process::ExitStatusExt;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -56,8 +56,11 @@ const DRAIN: Duration = Duration::from_millis(300);
 
 /// Raised by the signals that ask the harness to end.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+/// The number of the first of those signals; 0 before one came.
+static SIGNALLED: AtomicI32 = AtomicI32::new(0);
 
-extern "C" fn interrupted(_signal: libc::c_int) {
+extern "C" fn interrupted(signal: libc::c_int) {
+    let _ = SIGNALLED.compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
     INTERRUPTED.store(true, Ordering::SeqCst);
 }
 
@@ -82,10 +85,15 @@ fn lock(state: &State) -> MutexGuard<'_, Supervised> {
     state.0.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The exit code of a run under this launcher: the program's own when it
-/// ended by itself, 128 plus the signal's number when it died of one,
-/// and 0 when the launcher stopped it.
+/// The exit code of a run under this launcher: 128 plus the signal's
+/// number when a signal told the harness to end; otherwise the program's
+/// own when it ended by itself, 128 plus the signal's number when it died
+/// of one, and 0 when the launcher stopped it.
 fn exit_code(state: &State) -> i32 {
+    let signal = SIGNALLED.load(Ordering::SeqCst);
+    if signal != 0 {
+        return 128 + signal;
+    }
     let state = lock(state);
     match state.last {
         _ if state.by_launcher => 0,
@@ -485,7 +493,7 @@ pub fn launch(command: &[String], linked: &Linked) -> Result<i32, String> {
         }
     };
     let region = program.region().clone();
-    let mut core = Core::attach(program, content, log, linked.options, channel);
+    let mut core = Core::attach(program, content, log, linked.options.clone(), channel);
     core.set_outside(outside);
     core.set_launcher(Box::new(launch));
     let waking = shared.clone();

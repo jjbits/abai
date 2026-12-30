@@ -82,7 +82,10 @@ fn usage_lines(entry: &str) -> Vec<String> {
     vec![
         format!("usage: {entry}                   open a session"),
         format!("{pad}{entry} install           run the install touchpoint"),
-        format!("{pad}{entry} run -- ARGS       sidecar launch"),
+        format!("{pad}{entry} run [OPTIONS] -- ARGS"),
+        format!(
+            "{pad}    sidecar launch; OPTIONS: --auto, --deny-mutate, --budget N, --wake EVENT,..."
+        ),
         format!("{pad}{entry} config            machine-level model and credential settings"),
         format!("{pad}{entry} doctor [--offline] [--json] [--root DIR]"),
         format!("{pad}{entry} manifest [--json] print the effective manifest"),
@@ -310,20 +313,45 @@ fn run_verb(app: &Abaigram, args: &[String], io: &mut EntryIo) -> std::io::Resul
             )?;
             Ok(1)
         }
+        Some("mcp") if matches!(app.harness_selection(), crate::env::HarnessSelection::Off) => {
+            // off means no agent for this program: an MCP client's is one
+            writeln!(io.err, "{entry}: no harness attached (ABAI_HARNESS=off)")?;
+            Ok(1)
+        }
         Some("run") => {
-            // `run -- ARGS`: everything after the dashes is the program's
-            let args = match rest.first().map(String::as_str) {
-                Some("--") => &rest[1..],
-                Some(other) => {
-                    return usage(
-                        app,
-                        &format!("run takes -- and the program's arguments ({other})"),
-                        io,
-                    );
+            // `run [OPTIONS] -- ARGS`: the options are the harness
+            // binary's, which checks their values; everything after the
+            // dashes is the program's
+            let mut options = Vec::new();
+            let mut i = 0;
+            let args = loop {
+                match rest.get(i).map(String::as_str) {
+                    None => break &rest[i..],
+                    Some("--") => break &rest[i + 1..],
+                    Some(flag @ ("--auto" | "--deny-mutate")) => {
+                        options.push(flag.to_string());
+                        i += 1;
+                    }
+                    Some(flag @ ("--budget" | "--wake")) => match rest.get(i + 1) {
+                        Some(value) if !value.starts_with("--") => {
+                            options.push(flag.to_string());
+                            options.push(value.clone());
+                            i += 2;
+                        }
+                        _ => return usage(app, &format!("{flag} needs a value"), io),
+                    },
+                    Some(other) => {
+                        return usage(
+                            app,
+                            &format!(
+                                "run takes --auto, --deny-mutate, --budget N, --wake EVENT,... and -- with the program's arguments ({other})"
+                            ),
+                            io,
+                        );
+                    }
                 }
-                None => rest,
             };
-            match app.run_launch(args) {
+            match app.run_launch(&options, args) {
                 Ok(code) => Ok(code),
                 Err(reason) => {
                     writeln!(io.err, "{entry}: run: {reason}")?;
@@ -528,14 +556,14 @@ mod tests {
             "usage: demo abai                   open a session"
         );
         assert_eq!(
-            lines[6],
+            lines[7],
             "       demo abai manifest [--json] print the effective manifest"
         );
         assert_eq!(
-            lines[8],
+            lines[9],
             "       demo abai update [--check]  look for a newer release now and install it"
         );
-        assert_eq!(lines.len(), 9);
+        assert_eq!(lines.len(), 10);
     }
 
     #[test]
@@ -625,6 +653,34 @@ mod tests {
             run.err,
             "demo abai: config needs the harness, and none serves it\n"
         );
+    }
+
+    #[test]
+    fn run_refuses_what_is_not_one_of_its_options() {
+        let app = app_with(&[]);
+        let here = std::env::temp_dir();
+        for (args, problem) in [
+            (
+                &["abai", "run", "--all-events", "--", "x"][..],
+                "demo abai: run takes --auto, --deny-mutate, --budget N, --wake EVENT,... and -- with the program's arguments (--all-events)",
+            ),
+            (
+                &["abai", "run", "x"][..],
+                "demo abai: run takes --auto, --deny-mutate, --budget N, --wake EVENT,... and -- with the program's arguments (x)",
+            ),
+            (
+                &["abai", "run", "--budget"][..],
+                "demo abai: --budget needs a value",
+            ),
+            (
+                &["abai", "run", "--wake", "--", "x"][..],
+                "demo abai: --wake needs a value",
+            ),
+        ] {
+            let run = call(&app, args, &here, &[]);
+            assert_eq!(run.code, Some(2), "{args:?}");
+            assert_eq!(run.err.lines().next(), Some(problem), "{}", run.err);
+        }
     }
 
     fn fs_remove(dir: &Path) {

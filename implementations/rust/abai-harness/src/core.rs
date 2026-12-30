@@ -23,7 +23,7 @@ use abai_stub::region::{Region, SAFEPOINT_PAUSED, cells, header};
 use serde_json::{Map, Value, json};
 
 use crate::attention::{Budget, Timer, Watch, WatchOp, event_wakes};
-use crate::audit::{AuditLog, Entry};
+use crate::audit::{AuditLog, Entry, elapsed_ms, summarize_answer};
 use crate::model::Cancel;
 
 /// How long a `confirm` waits for the user when the manifest does not say.
@@ -151,6 +151,17 @@ pub trait Program: Send + Sync {
     fn region(&self) -> &Arc<Region>;
     fn manifest(&self) -> &Manifest;
     fn mode(&self) -> Mode;
+    /// The program's process id, for the audit log: this process when
+    /// the program is in it.
+    fn pid(&self) -> u32 {
+        std::process::id()
+    }
+    /// The connection the harness reaches the program by, for the audit
+    /// log: `direct` in the program's process, `k1` over its socket (the
+    /// name the TypeScript stub gives its first connection).
+    fn conn(&self) -> &'static str {
+        "direct"
+    }
     /// A call has just been posted.
     fn posted(&self, target: Target) {
         let _ = target;
@@ -185,6 +196,8 @@ pub type Outside = Arc<Mutex<VecDeque<(String, Map<String, Value>)>>>;
 
 /// The event of the program's exit.
 pub const EVENT_EXITED: &str = "abai.lifecycle.exited";
+/// The harness's own event for events the ring lost before they were read.
+pub const EVENT_DROPPED: &str = "abai.events.dropped";
 /// The event of a touchpoint held by a cooperative pause.
 pub const EVENT_PAUSE_BLOCKED: &str = "abai.pause.blocked";
 /// How long the program gets after each of the launcher's signals.
@@ -220,12 +233,23 @@ pub trait Launcher: Send {
 }
 
 /// The harness's own switches.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     /// Treat every `confirm` act as consented to, without asking.
     pub auto: bool,
     /// Refuse every capability whose effect is `mutate`.
     pub deny_mutate: bool,
+    /// Event names that wake the agent beyond the manifest's `wakes`.
+    pub wakes: Vec<String>,
+    /// Wakes per minute, in place of the manifest's budget.
+    pub budget: Option<u32>,
+    /// The owner's own text for the session's agent; it ends the system
+    /// prompt and wins over the rules there. Set by a program that links
+    /// the harness (`linked()`, then `options.addendum`), so it reaches
+    /// the agent in turns and thread mode; the separate binary of sidecar
+    /// mode has no way to be given one, and an MCP client's agent is not
+    /// given it.
+    pub addendum: Option<String>,
 }
 
 /// A declared field of an object may be absent; a present one must be of
@@ -290,10 +314,17 @@ pub struct Pending {
     pub name: String,
     pub context: Value,
     pub deadline: Instant,
+    /// When the program asked: the audit line's `ms` counts from here.
+    asked: Instant,
     answer: Option<(Value, String)>,
     /// The agent offered an answer the declaration does not allow.
     invalid: bool,
 }
+
+/// How many picture paths of waking events are held for the next wake.
+/// The wake shows the newest few and says the rest with their paths; a
+/// path older than these is in the transcript only.
+const WAKE_PICTURES_HELD: usize = 16;
 
 /// The agent end of every channel for one attached program.
 pub struct Core {
@@ -332,6 +363,9 @@ pub struct Core {
     net_absent: Option<String>,
     /// The pid of the launched program this core is bound to.
     bound_pid: Option<u64>,
+    /// The pictures of the events that wake the agent, not yet shown to
+    /// it: where each came from and its path, the newest few.
+    wake_pictures: VecDeque<(String, String)>,
 }
 
 impl fmt::Debug for Core {
@@ -361,7 +395,11 @@ impl Core {
             .as_ref()
             .and_then(|attention| attention.budget.clone())
             .unwrap_or_default();
-        let budget = Budget::new(limits.wakes_per_minute, limits.tokens_per_hour);
+        // --budget takes the place of the manifest's wakes per minute
+        let budget = Budget::new(
+            options.budget.or(limits.wakes_per_minute),
+            limits.tokens_per_hour,
+        );
         let mut core = Self {
             program,
             content,
@@ -370,6 +408,7 @@ impl Core {
             channel,
             reader,
             transcript: Transcript::default(),
+            wake_pictures: VecDeque::new(),
             pending: Vec::new(),
             decisions_opened: 0,
             attached: true,
@@ -411,6 +450,20 @@ impl Core {
         written
     }
 
+    /// What every line of this core carries: the program's pid and the
+    /// connection.
+    fn stamp(&self) -> Stamp {
+        Stamp {
+            pid: self.program.pid(),
+            conn: self.program.conn(),
+        }
+    }
+
+    /// An audit line of an act on this core's program.
+    fn entry(&self, act: &str, name: &str) -> Entry {
+        self.stamp().entry(act, name)
+    }
+
     fn flush_counters(&mut self) {
         let region = self.program.region().clone();
         let layout = &region.layout;
@@ -423,16 +476,22 @@ impl Core {
             let word = layout.turn_counter(name).expect("a declared turn");
             lines.push(("turn", name.as_str(), word, "no_harness"));
         }
-        lines.push(("mode", "fallback", header::MODE_FALLBACK, "undeclared_mode"));
+        lines.push(("mode", "", header::MODE_FALLBACK, "mode_fallback"));
+        let pid = self.program.pid();
         for (act, name, word, cause) in lines {
             let count = region[word].swap(0, Ordering::Relaxed);
             if count == 0 {
                 continue;
             }
+            let counter = match act {
+                "mode" => "abai.mode_fallback".to_string(),
+                _ => format!("{act}:{name}"),
+            };
+            // a counter is no connection's act
             let written = self.record(
-                Entry::new("counter", name)
+                Entry::new("counters", &counter)
+                    .pid(pid)
                     .outcome("default")
-                    .text("of", act)
                     .text("cause", cause)
                     .number("count", count),
             );
@@ -528,8 +587,8 @@ impl Core {
         self.program.mode()
     }
 
-    pub fn options(&self) -> Options {
-        self.options
+    pub fn options(&self) -> &Options {
+        &self.options
     }
 
     /// The user channel, when there is one.
@@ -646,16 +705,18 @@ impl Core {
     /// is stopped, gracefully when it declares how.
     pub fn end_launch(&mut self) {
         if self.program_running() {
-            let (outcome, stopped) = match self.lifecycle_stop() {
-                Ok(text) => ("ok", text),
-                Err(error) => ("failed", error.message),
-            };
-            self.record(
-                Entry::new("lifecycle", "stop")
-                    .outcome(outcome)
+            let started = Instant::now();
+            let stopped = self.lifecycle_stop();
+            let entry = self.entry("lifecycle", "stop");
+            let entry = match stopped {
+                Ok(_) => entry.outcome("ok").text("reason", "the harness is leaving"),
+                Err(error) => entry
+                    .outcome("error")
                     .text("reason", "the harness is leaving")
-                    .text("result", &stopped),
-            );
+                    .text("cause", error.code.as_str())
+                    .text("error", &error.message),
+            };
+            self.record(entry.ms(elapsed_ms(started)));
         }
     }
 
@@ -722,29 +783,46 @@ impl Core {
         for message in received {
             self.transcript.push(message.line());
             if message.speaks() {
-                self.record(Self::message_entry(&message, "ok"));
+                let entry = Self::message_entry(self.stamp(), &message, "ok");
+                self.record(entry);
             }
             events.push((crate::network::EVENT_MESSAGE.to_string(), message.payload()));
         }
     }
 
-    /// The audit line of a message (contract sections 7 and 10).
+    /// The audit line of a message (contract sections 7 and 10), up to
+    /// its outcome: a send adds its reason, its error and its time.
     #[cfg(unix)]
-    fn message_entry(message: &crate::network::HarnessMessage, outcome: &str) -> Entry {
+    fn message_entry(
+        stamp: Stamp,
+        message: &crate::network::HarnessMessage,
+        outcome: &str,
+    ) -> Entry {
+        use crate::audit::{FIELD_CAP, cap_value, cut};
+        let field = |text: &str| Value::String(cut(text, FIELD_CAP));
         let thread = message
             .thread
             .as_deref()
             .filter(|thread| Some(*thread) != message.id.as_deref());
-        Entry::new("message", &message.peer)
+        let mut params = Map::new();
+        params.insert("direction".to_string(), field(message.direction));
+        params.insert("network".to_string(), field(&message.network));
+        params.insert("addr".to_string(), field(&message.addr));
+        params.insert("kind".to_string(), field(&message.kind));
+        if let Some(thread) = thread {
+            params.insert("thread".to_string(), field(thread));
+        }
+        if let Some(re) = &message.re {
+            params.insert("re".to_string(), field(re));
+        }
+        let mut entry = stamp.entry("message", &cut(&message.peer, FIELD_CAP));
+        if let Some(id) = &message.id {
+            entry = entry.raw("id", field(id));
+        }
+        entry
+            .raw("params", Value::Object(params))
+            .raw("value", cap_value(&Value::String(message.body.clone())))
             .outcome(outcome)
-            .text("direction", message.direction)
-            .text("addr", &message.addr)
-            .text("network", &message.network)
-            .maybe("id", message.id.as_deref())
-            .maybe("thread", thread)
-            .maybe("re", message.re.as_deref())
-            .text("kind", &message.kind)
-            .text("body", &message.body)
     }
 
     /// Whether a message from the network waits to be read.
@@ -890,12 +968,11 @@ impl Core {
                         "# network: a message to {to} on {} was not sent: {why}",
                         membership.network
                     ));
-                    self.record(
-                        Self::message_entry(&entry, "error")
-                            .text("reason", reason)
-                            .text("error", &why)
-                            .number("ms", ms),
-                    );
+                    let line = Self::message_entry(self.stamp(), &entry, "error")
+                        .text("reason", reason)
+                        .text("error", &why)
+                        .ms(ms);
+                    self.record(line);
                     Err(ActError::new(Code::Error, why))
                 }
                 Ok(result) => {
@@ -905,11 +982,10 @@ impl Core {
                         "# network: sent {} to {} on {}",
                         encoded.id, entry.peer, membership.network
                     ));
-                    self.record(
-                        Self::message_entry(&entry, "ok")
-                            .text("reason", reason)
-                            .number("ms", ms),
-                    );
+                    let line = Self::message_entry(self.stamp(), &entry, "ok")
+                        .text("reason", reason)
+                        .ms(ms);
+                    self.record(line);
                     let answer = json!({
                         "id": encoded.id,
                         "network": membership.network,
@@ -939,9 +1015,14 @@ impl Core {
         let mut events = Vec::new();
         while let Some(item) = self.reader.next(Instant::now()) {
             match item {
+                // events the ring lost before they were read: on the
+                // transcript, and a wake, as the TypeScript harness has it
                 Item::Dropped(count) => {
                     self.transcript
-                        .push(format!("event abai.events.dropped {{\"count\":{count}}}"));
+                        .push(format!("event {EVENT_DROPPED} {{\"count\":{count}}}"));
+                    let mut payload = Map::new();
+                    payload.insert("count".to_string(), Value::from(count));
+                    events.push((EVENT_DROPPED.to_string(), payload));
                 }
                 Item::Event {
                     event,
@@ -989,22 +1070,65 @@ impl Core {
     /// The events among these that wake the agent, as lines for it
     /// (contract section 5.1: an event declared to wake, whose condition
     /// holds).
-    pub fn waking(&self, events: &[(String, Map<String, Value>)]) -> Vec<String> {
+    ///
+    /// A waking event's fields marked `picture` (section 5) are kept for
+    /// the wake too: `take_wake_pictures` gives them to the front that
+    /// shows pictures.
+    pub fn waking(&mut self, events: &[(String, Map<String, Value>)]) -> Vec<String> {
+        if events.is_empty() {
+            return Vec::new();
+        }
         let manifest = self.manifest();
-        events
+        let waking: Vec<&(String, Map<String, Value>)> = events
             .iter()
             .filter(|(name, payload)| {
                 // the program's exit and a touchpoint its pause holds
                 // always wake (contract sections 5.6 and 4.3)
                 name == EVENT_EXITED
                     || name == EVENT_PAUSE_BLOCKED
+                    // the agent missed events: it is told, whatever they were
+                    || name == EVENT_DROPPED
                     || Self::message_wakes(name, payload)
+                    // a message wakes by its kind alone, --wake or not
+                    || (name != "abai.net.message" && self.options.wakes.contains(name))
                     || manifest
                         .event(name)
                         .is_some_and(|event| event_wakes(event.wakes.as_deref(), payload))
             })
+            .collect();
+        let mut pictures: Vec<(String, String)> = Vec::new();
+        for (name, payload) in &waking {
+            let Some(event) = manifest.event(name) else {
+                continue;
+            };
+            for (field, declared) in &event.payload.0 {
+                let path = payload.get(field).and_then(Value::as_str).unwrap_or("");
+                if declared.is_picture() && !path.is_empty() {
+                    pictures.push((format!("event {name}, field {field}"), path.to_string()));
+                }
+            }
+        }
+        let reasons = waking
+            .into_iter()
             .map(|(name, payload)| Self::wake_reason(name, payload))
-            .collect()
+            .collect();
+        for picture in pictures {
+            // the same file given again is one picture, at its newest place
+            self.wake_pictures.retain(|held| *held != picture);
+            self.wake_pictures.push_back(picture);
+        }
+        // a front may never take them (an MCP client is given paths), and
+        // a wake may be held back for long: the newest are kept
+        while self.wake_pictures.len() > WAKE_PICTURES_HELD {
+            self.wake_pictures.pop_front();
+        }
+        reasons
+    }
+
+    /// The pictures of the events that woke the agent since this was
+    /// last asked: where each came from, and its path.
+    pub fn take_wake_pictures(&mut self) -> Vec<(String, String)> {
+        self.wake_pictures.drain(..).collect()
     }
 
     /// A message one agent said to another wakes; the other kinds an
@@ -1205,7 +1329,9 @@ impl Core {
     }
 
     /// What stands for consent to an act of a policy. `question` is what
-    /// the user is asked for a `confirm` act.
+    /// the user is shown for a `confirm` act: a title line (`abai: ...`),
+    /// the act's doc, what is asked and the agent's reason, as the
+    /// TypeScript harness shows them.
     fn consent(&mut self, policy: Policy, question: &str, limit: Option<Duration>) -> Consent {
         if policy != Policy::Confirm || self.options.auto {
             return Consent::Auto;
@@ -1282,11 +1408,109 @@ impl Core {
         }
     }
 
-    /// Write a knob.
+    /// Write a knob. Every refusal past the reason is on the record, with
+    /// the words the agent is given.
     pub fn set(&mut self, name: &str, value: &Value, reason: &str) -> Result<Value, ActError> {
         self.require_attached()?;
         Self::require_reason(reason)?;
-        let manifest = self.manifest().clone();
+        let started = Instant::now();
+        let stamp = self.stamp();
+        // a refusal: no value landed
+        // a write the program never took is `failed`; any other refusal is `error`
+        let refused = |error: &ActError, consent: Option<&str>, since: Instant| {
+            let outcome = if error.code == Code::Timeout {
+                "failed"
+            } else {
+                "error"
+            };
+            stamp
+                .entry("knob", name)
+                .outcome(outcome)
+                .text("cause", error.code.as_str())
+                .maybe("consent", consent)
+                .text("reason", reason)
+                .text("error", &error.message)
+                .ms(elapsed_ms(since))
+        };
+        let checked = self.knob_problem(name, value);
+        let (index, cell) = match checked {
+            Ok(found) => found,
+            Err(error) => {
+                self.record(refused(&error, None, started));
+                return Err(error);
+            }
+        };
+        let policy = cell.policy.unwrap_or(Policy::Auto);
+        let consent = self.consent(
+            policy,
+            &format!(
+                "abai: write {name}\n{}\nValue: {value}\nReason: {reason}",
+                cell.doc
+            ),
+            None,
+        );
+        let shown = Self::shown(policy, consent);
+        let landed = |value: &Value, since: Instant| {
+            stamp
+                .entry("knob", name)
+                .value("value", value)
+                .outcome("ok")
+                .maybe("consent", shown)
+                .text("reason", reason)
+                .ms(elapsed_ms(since))
+        };
+        if consent == Consent::Denied {
+            let error = ActError::new(Code::Denied, "the user did not consent");
+            self.record(refused(&error, shown, started));
+            return Err(error);
+        }
+
+        // from here the time is the program's: from dispatch to settle
+        let dispatched = Instant::now();
+        let region = self.region().clone();
+        if !cell.ty.is_sized() {
+            if !cells::write_scalar_knob(&region, index, value) {
+                let error = ActError::new(Code::Invalid, "the value does not fit the knob");
+                self.record(refused(&error, shown, dispatched));
+                return Err(error);
+            }
+            self.record(landed(value, dispatched));
+            return Ok(json!({"name": name, "value": value}));
+        }
+
+        // a sized knob is delivered to the program's handler at a safepoint
+        let timeout = cell
+            .timeout
+            .as_deref()
+            .or(Some(DEFAULT_KNOB_TIMEOUT))
+            .and_then(duration_ms)
+            .map_or(Duration::from_secs(30), Duration::from_millis);
+        match self.round_trip(
+            Target::Knob { index },
+            value.to_string().as_bytes(),
+            timeout,
+        ) {
+            Ok(_) => {
+                cells::write_mirror(&region, index, value);
+                self.record(landed(value, dispatched));
+                Ok(json!({"name": name, "value": value}))
+            }
+            Err(error) => {
+                self.record(refused(&error, shown, dispatched));
+                Err(error)
+            }
+        }
+    }
+
+    /// Whether a value can be written to a knob: the knob's index and
+    /// declaration, or why not. Everything that can make the write
+    /// invalid is checked before the user is asked.
+    fn knob_problem(
+        &self,
+        name: &str,
+        value: &Value,
+    ) -> Result<(usize, abai_stub::manifest::CellDecl), ActError> {
+        let manifest = self.manifest();
         let Some(index) = manifest.cells.iter().position(|c| c.name == name) else {
             return Err(ActError::new(
                 Code::Unknown,
@@ -1318,10 +1542,8 @@ impl Core {
                 ));
             }
         }
-        // everything that can make the write invalid is checked before
-        // the user is asked
-        let json = value.to_string();
         if cell.ty.is_sized() && !value.is_null() {
+            let json = value.to_string();
             let size = value.as_str().map_or(json.len(), str::len);
             if size > cell.slot_bytes() as usize {
                 return Err(ActError::new(
@@ -1333,108 +1555,83 @@ impl Core {
                 ));
             }
         }
-        let policy = cell.policy.unwrap_or(Policy::Auto);
-        let consent = self.consent(
-            policy,
-            &format!("Set {name} to {value}? Reason: {reason}"),
-            None,
-        );
-        let entry = |outcome: &str| {
-            Entry::new("knob", name)
-                .outcome(outcome)
-                .value("value", value)
-                .text("reason", reason)
-                .maybe("consent", Self::shown(policy, consent))
-        };
-        if consent == Consent::Denied {
-            self.record(entry("denied"));
-            return Err(ActError::new(Code::Denied, "the user did not consent"));
-        }
-
-        let region = self.region().clone();
-        if !cell.ty.is_sized() {
-            if !cells::write_scalar_knob(&region, index, value) {
-                return Err(ActError::new(
-                    Code::Invalid,
-                    "the value does not fit the knob",
-                ));
-            }
-            self.record(entry("ok"));
-            return Ok(json!({"name": name, "value": value}));
-        }
-
-        // a sized knob is delivered to the program's handler at a safepoint
-        let timeout = cell
-            .timeout
-            .as_deref()
-            .or(Some(DEFAULT_KNOB_TIMEOUT))
-            .and_then(duration_ms)
-            .map_or(Duration::from_secs(30), Duration::from_millis);
-        match self.round_trip(Target::Knob { index }, json.as_bytes(), timeout) {
-            Ok(_) => {
-                cells::write_mirror(&region, index, value);
-                self.record(entry("ok"));
-                Ok(json!({"name": name, "value": value}))
-            }
-            Err(error) => {
-                let outcome = if error.code == Code::Timeout {
-                    "timeout"
-                } else {
-                    "failed"
-                };
-                self.record(entry(outcome).text("error", &error.message));
-                Err(error)
-            }
-        }
+        Ok((index, cell.clone()))
     }
 
-    /// Call a capability.
+    /// Call a capability. Every refusal past the reason is on the
+    /// record, with the words the agent is given; so is a refusal the
+    /// harness's own `--deny-mutate` makes.
     pub fn call(&mut self, name: &str, params: &Value, reason: &str) -> Result<Value, ActError> {
         self.require_attached()?;
         Self::require_reason(reason)?;
-        let manifest = self.manifest().clone();
-        let Some(index) = manifest.capabilities.iter().position(|c| c.name == name) else {
-            return Err(ActError::new(
-                Code::Unknown,
-                format!("{name} is not a capability"),
-            ));
-        };
-        let capability = &manifest.capabilities[index];
+        let started = Instant::now();
+        let stamp = self.stamp();
+        // params the agent did not give are not on the line, as in the
+        // TypeScript harness; the capability is still called with {}
+        let given = !params.is_null();
         let empty = json!({});
-        let params = if params.is_null() { &empty } else { params };
-        let entry = |outcome: &str| {
-            Entry::new("call", name)
-                .outcome(outcome)
-                .value("params", params)
+        let params = if given { params } else { &empty };
+        let entry = |outcome: &str, consent: Option<&str>| {
+            let line = stamp.entry("capability", name);
+            let line = if given {
+                line.value("params", params)
+            } else {
+                line
+            };
+            line.outcome(outcome)
+                .maybe("consent", consent)
                 .text("reason", reason)
         };
+        let refused = |error: &ActError, consent: Option<&str>, since: Instant| {
+            let outcome = if error.code == Code::Forbidden {
+                "forbidden"
+            } else {
+                "error"
+            };
+            entry(outcome, consent)
+                .text("error", &error.message)
+                .text("cause", error.code.as_str())
+                .ms(elapsed_ms(since))
+        };
+        let manifest = self.manifest().clone();
+        let Some(index) = manifest.capabilities.iter().position(|c| c.name == name) else {
+            let error = ActError::new(Code::Unknown, format!("{name} is not a capability"));
+            self.record(refused(&error, None, started));
+            return Err(error);
+        };
+        let capability = &manifest.capabilities[index];
         if capability.policy == Policy::Forbid {
-            self.record(entry("forbidden"));
-            return Err(ActError::new(
-                Code::Forbidden,
-                "policy forbids this capability",
-            ));
+            let error = ActError::new(Code::Forbidden, "policy forbids this capability");
+            self.record(refused(&error, None, started));
+            return Err(error);
         }
         if self.options.deny_mutate && capability.effect == Effect::Mutate {
-            self.record(entry("denied").text("error", "the harness denies mutating calls"));
-            return Err(ActError::new(
+            let error = ActError::new(
                 Code::Denied,
                 "this harness was started to refuse capabilities that change the program",
-            ));
+            );
+            self.record(refused(&error, None, started));
+            return Err(error);
         }
         if let Some(problem) = schema_problem(params, &capability.params) {
-            return Err(ActError::new(Code::Invalid, format!("params: {problem}")));
+            let error = ActError::new(Code::Invalid, format!("params: {problem}"));
+            self.record(refused(&error, None, started));
+            return Err(error);
         }
         let policy = capability.policy;
         let consent = self.consent(
             policy,
-            &format!("Call {name} with {params}? Reason: {reason}"),
+            &format!(
+                "abai: {name}\n{}\nParams: {params}\nReason: {reason}",
+                capability.doc
+            ),
             None,
         );
         let shown = Self::shown(policy, consent);
         if consent == Consent::Denied {
-            self.record(entry("denied").maybe("consent", shown));
-            return Err(ActError::new(Code::Denied, "the user did not consent"));
+            let error = ActError::new(Code::Denied, "the user did not consent");
+            self.record(refused(&error, shown, started));
+            return Err(error);
         }
 
         let timeout = capability
@@ -1447,26 +1644,16 @@ impl Core {
             index,
             immediate: capability.dispatch == Dispatch::Immediate,
         };
-        let started = Instant::now();
+        // from here the time is the program's: from dispatch to settle
+        let dispatched = Instant::now();
         let result = self.round_trip(target, params.to_string().as_bytes(), timeout);
-        let ms = started.elapsed().as_millis() as u64;
         match result {
             Ok(bytes) => {
-                self.record(entry("ok").maybe("consent", shown).number("ms", ms));
+                self.record(entry("ok", shown).ms(elapsed_ms(dispatched)));
                 Ok(serde_json::from_slice(&bytes).unwrap_or(Value::Null))
             }
             Err(error) => {
-                let outcome = if error.code == Code::Timeout {
-                    "timeout"
-                } else {
-                    "failed"
-                };
-                self.record(
-                    entry(outcome)
-                        .maybe("consent", shown)
-                        .text("error", &error.message)
-                        .number("ms", ms),
-                );
+                self.record(refused(&error, shown, dispatched));
                 Err(error)
             }
         }
@@ -1513,17 +1700,30 @@ impl Core {
             "restart" => policies.restart.unwrap_or(Policy::Confirm),
             _ => Policy::Auto,
         };
-        let entry = |outcome: &str| {
-            Entry::new("lifecycle", op)
+        let started = Instant::now();
+        let stamp = self.stamp();
+        let entry = |outcome: &str, consent: Option<&str>| {
+            stamp
+                .entry("lifecycle", op)
                 .outcome(outcome)
+                .maybe("consent", consent)
                 .text("reason", reason)
         };
+        let refused = |error: &ActError, consent: Option<&str>| {
+            let outcome = if error.code == Code::Forbidden {
+                "forbidden"
+            } else {
+                "error"
+            };
+            entry(outcome, consent)
+                .text("cause", error.code.as_str())
+                .text("error", &error.message)
+                .ms(elapsed_ms(started))
+        };
         if policy == Policy::Forbid {
-            self.record(entry("forbidden"));
-            return Err(ActError::new(
-                Code::Forbidden,
-                format!("policy forbids lifecycle {op}"),
-            ));
+            let error = ActError::new(Code::Forbidden, format!("policy forbids lifecycle {op}"));
+            self.record(refused(&error, None));
+            return Err(error);
         }
         // what cannot be done is said before the user is asked about it
         let running = self.program_running();
@@ -1536,16 +1736,24 @@ impl Core {
             _ => None,
         };
         if let Some(why) = pointless {
-            self.record(entry("failed").text("error", why));
-            return Err(ActError::new(Code::Invalid, why));
+            let error = ActError::new(Code::Invalid, why);
+            self.record(refused(&error, None));
+            return Err(error);
         }
-        let consent = self.consent(policy, &format!("{op} the program? Reason: {reason}"), None);
+        let consent = self.consent(
+            policy,
+            &format!("abai: lifecycle {op}\n{op} the program.\nReason: {reason}"),
+            None,
+        );
         let shown = Self::shown(policy, consent);
         if consent == Consent::Denied {
-            self.record(entry("denied").maybe("consent", shown));
-            return Err(ActError::new(Code::Denied, "the user did not consent"));
+            let error = ActError::new(Code::Denied, "the user did not consent");
+            self.record(refused(&error, shown));
+            return Err(error);
         }
         let pause = declared.as_ref().map_or(Pause::None, |l| l.pause);
+        // from here the time is the operation's, not the person's answer
+        let dispatched = Instant::now();
         let done = match op {
             "pause" => self.lifecycle_pause(pause),
             "resume" => self.lifecycle_resume(),
@@ -1564,17 +1772,30 @@ impl Core {
             }
         };
         match done {
+            // stamped after the operation: a start or a restart has a new program, with a new pid
             Ok(text) => {
-                self.record(entry("ok").maybe("consent", shown));
+                let line = self
+                    .stamp()
+                    .entry("lifecycle", op)
+                    .outcome("ok")
+                    .maybe("consent", shown)
+                    .text("reason", reason)
+                    .ms(elapsed_ms(dispatched));
+                self.record(line);
                 self.transcript.push(format!("# lifecycle {op}: {text}"));
                 Ok(json!({"op": op, "result": text}))
             }
             Err(error) => {
-                self.record(
-                    entry("failed")
-                        .maybe("consent", shown)
-                        .text("error", &error.message),
-                );
+                let line = self
+                    .stamp()
+                    .entry("lifecycle", op)
+                    .outcome("error")
+                    .maybe("consent", shown)
+                    .text("reason", reason)
+                    .text("cause", error.code.as_str())
+                    .text("error", &error.message)
+                    .ms(elapsed_ms(dispatched));
+                self.record(line);
                 Err(error)
             }
         }
@@ -1783,36 +2004,43 @@ impl Core {
 
     /// The program asks a decision. Returns the id the agent answers by,
     /// or the outcome at once when policy forbids asking.
+    /// `asked` is when the program reached the decision; `timeout` is
+    /// what is left of its time.
     pub fn open_decision(
         &mut self,
         name: &str,
         context: Value,
+        asked: Instant,
         timeout: Duration,
     ) -> Result<String, Outcome> {
         let Some(decision) = self.manifest().decision(name).cloned() else {
             return Err(Outcome::Default);
         };
+        // settled before the agent sees it: it has no id
+        let stamp = self.stamp();
         if decision.policy == Policy::Forbid {
-            self.record(
-                Entry::new("decision", name)
-                    .outcome("default")
-                    .text("source", "default")
-                    .text("cause", "forbidden")
-                    .value("value", &decision.default),
-            );
+            // nobody may be asked: the line says only that, as the TypeScript stub's does
+            let line = stamp
+                .entry("decision", name)
+                .outcome("default")
+                .text("cause", "forbidden");
+            self.record(line);
             return Err(Outcome::Default);
         }
+        let at_once = |cause: &str| {
+            stamp
+                .entry("decision", name)
+                .raw("value", summarize_answer(&decision, &decision.default))
+                .outcome("default")
+                .text("cause", cause)
+        };
         // a confirm with nobody to ask: the default applies at once, and
         // the agent is not woken for an answer that could not apply
         if decision.policy == Policy::Confirm && !self.options.auto && self.channel.is_none() {
-            self.record(
-                Entry::new("decision", name)
-                    .outcome("default")
-                    .text("source", "default")
-                    .text("cause", "denied")
-                    .value("value", &decision.default)
-                    .text("consent", "denied"),
-            );
+            let line = at_once("denied")
+                .text("consent", "denied")
+                .ms(elapsed_ms(asked));
+            self.record(line);
             return Err(Outcome::Default);
         }
         self.decisions_opened += 1;
@@ -1822,6 +2050,7 @@ impl Core {
             name: name.to_string(),
             context,
             deadline: Instant::now() + timeout,
+            asked,
             answer: None,
             invalid: false,
         });
@@ -1899,13 +2128,20 @@ impl Core {
             .decision(&pending.name)
             .cloned()
             .expect("a pending decision is declared");
-        let default = |cause: &str, reason: Option<&str>| {
-            Entry::new("decision", &pending.name)
-                .outcome("default")
-                .text("source", "default")
+        let stamp = self.stamp();
+        let head = |value: &Value, outcome: &str| {
+            stamp
+                .entry("decision", &pending.name)
+                .text("id", &pending.id)
+                .raw("value", summarize_answer(&decision, value))
+                .outcome(outcome)
+        };
+        let default = |cause: &str, consent: Option<&str>, reason: Option<&str>| {
+            head(&decision.default, "default")
                 .text("cause", cause)
-                .value("value", &decision.default)
+                .maybe("consent", consent)
                 .maybe("reason", reason)
+                .ms(elapsed_ms(pending.asked))
         };
         let late = Instant::now() >= pending.deadline;
         let Some((answer, reason)) = pending.answer else {
@@ -1917,7 +2153,7 @@ impl Core {
             } else {
                 (unanswered, why)
             };
-            self.record(default(cause, why));
+            self.record(default(cause, None, why));
             return Outcome::Default;
         };
         // an answer on file was given in time (`decide` takes none close
@@ -1926,33 +2162,51 @@ impl Core {
         let asks = decision.policy == Policy::Confirm && !self.options.auto;
         let left = pending.deadline.saturating_duration_since(Instant::now());
         if asks && left.is_zero() {
-            self.record(default("timeout", Some(&reason)));
+            self.record(default("timeout", None, Some(&reason)));
             return Outcome::Default;
         }
-        let question = format!("Answer {} with {answer}? Reason: {reason}", pending.name);
+        let question = format!(
+            "abai: decide {}\n{}\nAnswer: {answer}\nReason: {reason}",
+            pending.name, decision.doc
+        );
         let consent = self.consent(decision.policy, &question, Some(left));
         if consent == Consent::Denied {
-            self.record(default("denied", Some(&reason)).text("consent", "denied"));
+            self.record(default("denied", Some("denied"), Some(&reason)));
             return Outcome::Default;
         }
         if !still_wanted() {
-            self.record(default("timeout", Some(&reason)));
+            self.record(default("timeout", None, Some(&reason)));
             return Outcome::Default;
         }
-        self.record(
-            Entry::new("decision", &pending.name)
-                .outcome("ok")
-                .text("source", "agent")
-                .value("value", &answer)
-                .text("reason", &reason)
-                .maybe("consent", Self::shown(decision.policy, consent)),
-        );
+        // the value is summarized: the answer itself is never on the record
+        let line = head(&answer, "agent")
+            .maybe("consent", Self::shown(decision.policy, consent))
+            .text("reason", &reason)
+            .ms(elapsed_ms(pending.asked));
+        self.record(line);
         Outcome::Answer(answer)
     }
 
-    /// Write the audit line of a turn or a touchpoint that ended.
-    pub fn record_touch(&mut self, act: &str, name: &str, outcome: &str, cause: Option<&str>) {
-        self.record(Entry::new(act, name).outcome(outcome).maybe("cause", cause));
+    /// Write the audit line of a touchpoint (`install`, `session`) that
+    /// ended: the Rust harness's own act.
+    pub fn record_touch(&mut self, name: &str, outcome: &str, cause: Option<&str>) {
+        let line = self
+            .entry("touchpoint", name)
+            .outcome(outcome)
+            .maybe("cause", cause);
+        self.record(line);
+    }
+
+    /// Write the audit line of a turn that ended: `ok`, or `default` with
+    /// its cause. `asked` is when the program reached the turn. A turn
+    /// has no id the agent sees, so its line has none.
+    pub fn record_turn(&mut self, name: &str, outcome: &str, cause: Option<&str>, asked: Instant) {
+        let line = self
+            .entry("turn", name)
+            .outcome(outcome)
+            .maybe("cause", cause)
+            .ms(elapsed_ms(asked));
+        self.record(line);
     }
 
     /// The last lines of the audit log, oldest first.
@@ -1967,10 +2221,17 @@ impl Core {
     /// What the harness is attached to, and what is open.
     pub fn status(&self) -> Value {
         let manifest = self.manifest();
+        let now = Instant::now();
         json!({
             "program": manifest.name,
+            "pid": self.program.pid(),
+            "connection": self.program.conn(),
             "mode": self.mode().as_str(),
             "attached": self.attached,
+            // why it detached, once it has
+            "detached": self.detach_reason,
+            // the seconds left in the step in progress, when it has a limit
+            "step_left_s": self.time_left().map(|left| left.as_secs()),
             "audit": {
                 "path": self.audit.path().display().to_string(),
                 "failed": self.audit.failed(),
@@ -1980,6 +2241,8 @@ impl Core {
                 "name": p.name,
                 "context": p.context,
                 "answered": p.answer.is_some(),
+                // rounded down: a deadline is better read short than long
+                "due_s": p.deadline.saturating_duration_since(now).as_secs(),
             })).collect::<Vec<_>>(),
             "transcript": self.transcript.next(),
             "watches": self.watches.iter().map(|w| json!({
@@ -1987,7 +2250,27 @@ impl Core {
                 "op": w.op.as_str(),
                 "value": w.value,
             })).collect::<Vec<_>>(),
-            "timers": self.timers.len(),
+            "timers": self.timers.iter().map(|t| json!({
+                // rounded up: a timer set for 2 s reads 2, not 1
+                "in_s": t.due.saturating_duration_since(now).as_millis().div_ceil(1000) as u64,
+                // cut, so 32 long notes cannot push the rest out of the result
+                "note": crate::audit::cut(&t.note, 200),
+            })).collect::<Vec<_>>(),
+            "budget": self.budget.status(now),
         })
+    }
+}
+
+/// What every audit line of one program carries before its act: the
+/// program's pid and the connection.
+#[derive(Debug, Clone, Copy)]
+struct Stamp {
+    pid: u32,
+    conn: &'static str,
+}
+
+impl Stamp {
+    fn entry(self, act: &str, name: &str) -> Entry {
+        Entry::new(act, name).pid(self.pid).conn(self.conn)
     }
 }

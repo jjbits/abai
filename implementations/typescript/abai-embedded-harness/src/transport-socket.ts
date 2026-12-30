@@ -430,6 +430,7 @@ export class SocketTransport implements StubTransport {
 				name: hook.hook,
 				context: isRecord(hook.payload) ? hook.payload : {},
 				deadline: Date.now() + hook.timeoutMs,
+				content: typeof hook.content === "string" ? hook.content : undefined,
 			});
 		});
 	}

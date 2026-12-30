@@ -10,9 +10,10 @@ use abai_stub::content::Content;
 use abai_stub::manifest::{Manifest, Mode};
 use serde_json::Value;
 
-use crate::core::Core;
+use crate::core::{Core, Options};
 use crate::embedded::{Front, RunEnd, Wake};
-use crate::model::{Message, Model, ModelError, Request, Stop, ToolResult, ToolSpec};
+use crate::model::{Message, Model, ModelError, Picture, Request, Stop, ToolResult, ToolSpec};
+use crate::picture::{MAX_AT_ONCE, MAX_KEPT, Pictures};
 use crate::prompt::{self, Form};
 use crate::tools;
 
@@ -24,6 +25,13 @@ const WAKE_LINES: usize = 40;
 /// steps are forgotten: the cells and the transcript are the record, not
 /// the conversation.
 pub const MAX_MESSAGES: usize = 400;
+/// How many times the provider may refuse a request for its pictures
+/// before no more are shown in the session. One refusal may be one bad
+/// file; a second says the model takes none.
+const PICTURE_REFUSALS: u32 = 2;
+/// What the agent is told of a picture once that has happened.
+const NO_PICTURES: &str =
+    "the model's provider refused pictures earlier, and none is shown in this session";
 
 /// The harness's own agent.
 pub struct Agent {
@@ -37,6 +45,9 @@ pub struct Agent {
     reached: bool,
     /// The number of the first transcript line the agent has not been shown.
     shown: u64,
+    /// How many requests the provider refused for the pictures in them:
+    /// each was accepted once sent again without.
+    picture_refusals: u32,
 }
 
 impl std::fmt::Debug for Agent {
@@ -49,11 +60,17 @@ impl std::fmt::Debug for Agent {
 }
 
 impl Agent {
-    /// An agent for a program, on a model.
-    pub fn new(model: Box<dyn Model>, manifest: &Manifest, content: &Content, mode: Mode) -> Self {
+    /// An agent for a program, on a model, told the harness's options.
+    pub fn new(
+        model: Box<dyn Model>,
+        manifest: &Manifest,
+        content: &Content,
+        mode: Mode,
+        options: &Options,
+    ) -> Self {
         Self {
             model,
-            system: prompt::compose(manifest, content, mode, Form::Session),
+            system: prompt::compose_with(manifest, content, mode, Form::Session, options),
             tools: tools::offered(
                 mode,
                 tools::network_expected(manifest, &|name| std::env::var(name).ok()),
@@ -62,6 +79,7 @@ impl Agent {
             steps: Vec::new(),
             reached: false,
             shown: 0,
+            picture_refusals: 0,
         }
     }
 
@@ -86,9 +104,118 @@ impl Agent {
         }
     }
 
+    /// What collects the pictures of one act: up to `room` files are
+    /// read, or none once the provider has refused them too often.
+    fn pictures(&self, room: usize) -> Pictures {
+        if self.picture_refusals >= PICTURE_REFUSALS {
+            Pictures::closed(NO_PICTURES)
+        } else {
+            Pictures::with_room(room)
+        }
+    }
+
+    /// The pictures that come with a wake (contract section 5): the
+    /// marked fields of a decision's context, and those of the events
+    /// that woke the agent.
+    fn wake_pictures(&self, core: &mut Core, wake: &Wake) -> Pictures {
+        let mut pictures = self.pictures(MAX_AT_ONCE);
+        match wake {
+            Wake::Decision { name, context, .. } => {
+                let marked: Vec<String> = core
+                    .manifest()
+                    .decision(name)
+                    .map(|decision| {
+                        decision
+                            .context
+                            .0
+                            .iter()
+                            .filter(|(_, field)| field.is_picture())
+                            .map(|(field, _)| field.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for field in marked {
+                    pictures.look(
+                        format!("decision {name}, field {field}"),
+                        context.get(&field),
+                    );
+                }
+            }
+            Wake::Attention { .. } => {
+                // the newest are shown; an older one is said, with its path
+                let held = core.take_wake_pictures();
+                let older = held.len().saturating_sub(MAX_AT_ONCE);
+                for (at, (label, path)) in held.into_iter().enumerate() {
+                    let path = Value::String(path);
+                    if at < older {
+                        pictures.pass(label, Some(&path));
+                    } else {
+                        pictures.look(label, Some(&path));
+                    }
+                }
+            }
+            Wake::Turn { .. } | Wake::Install => {}
+        }
+        pictures
+    }
+
+    /// Whether the conversation holds a picture.
+    fn holds_pictures(&self) -> bool {
+        self.conversation
+            .iter()
+            .any(|entry| matches!(entry, Message::Pictures(pictures) if !pictures.is_empty()))
+    }
+
+    /// Put pictures into the conversation, after the entry they came
+    /// with, and let the oldest go: every request sends the whole
+    /// conversation, so it holds `MAX_KEPT` pictures at most. Entries go
+    /// whole, the newest first to stay, and one that goes leaves a line
+    /// naming its files in its place.
+    fn show(&mut self, pictures: Vec<Picture>) {
+        if pictures.is_empty() {
+            return;
+        }
+        self.conversation.push(Message::Pictures(pictures));
+        let mut kept = 0;
+        for entry in self.conversation.iter_mut().rev() {
+            let Message::Pictures(pictures) = entry else {
+                continue;
+            };
+            if kept + pictures.len() <= MAX_KEPT {
+                kept += pictures.len();
+            } else {
+                // nothing older stays either
+                kept = MAX_KEPT;
+                *entry = gone(pictures, "older pictures leave your view");
+            }
+        }
+    }
+
+    /// Put the conversation back as it was before its pictures were
+    /// taken out for a second try that did not settle anything.
+    fn put_back(&mut self, refused: &mut Option<Vec<Message>>) {
+        if let Some(conversation) = refused.take() {
+            self.conversation = conversation;
+        }
+    }
+
+    /// Take every picture out of the conversation, leaving the lines.
+    fn take_pictures_out(&mut self, why: &str) {
+        for entry in &mut self.conversation {
+            if let Message::Pictures(pictures) = entry {
+                *entry = gone(pictures, why);
+            }
+        }
+    }
+
     /// Forget the oldest steps, keeping the newest `keep` of them.
     fn forget_oldest(&mut self, keep: usize) {
         if self.steps.len() <= keep {
+            return;
+        }
+        if keep == 0 {
+            self.conversation.clear();
+            self.steps.clear();
             return;
         }
         let cut = self.steps[self.steps.len() - keep];
@@ -99,9 +226,15 @@ impl Agent {
             .collect();
     }
 
-    /// One step: `input` goes to the model, and its tool calls are run
-    /// until it stops asking for any.
-    fn step(&mut self, core: &mut Core, input: String, deadline: Option<Instant>) -> RunEnd {
+    /// One step: `input` goes to the model, with the pictures that came
+    /// with it, and its tool calls are run until it stops asking for any.
+    fn step(
+        &mut self,
+        core: &mut Core,
+        mut input: String,
+        with: Pictures,
+        deadline: Option<Instant>,
+    ) -> RunEnd {
         while self.conversation.len() > MAX_MESSAGES && self.steps.len() > 1 {
             self.forget_oldest(self.steps.len() - 1);
         }
@@ -109,15 +242,23 @@ impl Agent {
         // fails can be taken back whole
         let start = self.conversation.len();
         self.steps.push(start);
+        note(core, &with);
+        input.push_str(&with.lines());
         self.conversation.push(Message::User(input));
+        self.show(with.into_shown());
         self.model.cancel_with(core.cancel());
+        // the conversation as it was when the provider refused it with
+        // pictures in it, while it is being sent again without them
+        let mut refused: Option<Vec<Message>> = None;
         for _ in 0..MAX_ROUNDS {
             let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
             if left.is_some_and(|left| left.is_zero()) {
+                self.put_back(&mut refused);
                 core.transcript.push("# the step's time is up");
                 Self::say(core, "(the time for this step is up)");
                 return RunEnd::Done;
             }
+            let carried = self.holds_pictures();
             let request = Request {
                 system: &self.system,
                 tools: &self.tools,
@@ -125,37 +266,97 @@ impl Agent {
                 limit: left,
             };
             let reply = match self.model.complete(&request) {
-                Ok(reply) => reply,
-                // the harness is ending: the step is taken back, and the
-                // loop that runs this front end sees the stop next
-                Err(ModelError::Cancelled) => {
-                    core.transcript
-                        .push("# the model request was cut off: the harness is ending");
-                    self.conversation.truncate(start);
-                    self.steps.pop();
-                    return RunEnd::Cut;
-                }
-                // a model that never answered, or cannot be reached, is a
-                // harness without a model: it detaches
-                Err(error) if !self.reached || matches!(error, ModelError::Unreachable(_)) => {
-                    return RunEnd::Unreachable(error.to_string());
-                }
-                // a later failure ends this step alone, and the step is
-                // taken back so the next one starts from a sound history
-                Err(error) => {
-                    core.transcript.push(format!("# model: {error}"));
-                    Self::say(core, &format!("({error})"));
-                    self.conversation.truncate(start);
-                    self.steps.pop();
-                    if matches!(error, ModelError::Rejected { .. }) {
-                        // a request the provider will not take is most
-                        // often a conversation grown past what it reads
-                        let keep = self.steps.len() / 2;
-                        self.forget_oldest(keep);
-                        core.transcript
-                            .push("# the agent forgot the older half of its conversation");
+                Ok(reply) => {
+                    if refused.is_some() && reply.stop == Stop::Refusal {
+                        // a reply the provider declined says nothing of
+                        // the pictures: they are put back, and the step
+                        // is taken back below
+                        self.put_back(&mut refused);
+                    } else if refused.take().is_some() {
+                        // accepted without them: the pictures were why
+                        self.picture_refusals += 1;
+                        if self.picture_refusals >= PICTURE_REFUSALS {
+                            core.transcript.push(
+                                "# model: the provider refuses pictures: no more are shown in this session",
+                            );
+                        }
+                    } else if carried {
+                        // a request with pictures was taken: an earlier
+                        // refusal was of one picture, not of pictures
+                        self.picture_refusals = 0;
                     }
-                    return RunEnd::Done;
+                    reply
+                }
+                // a request the provider will not take for what is in it,
+                // with pictures in it: they are taken out and it is sent
+                // once more. A model that takes no pictures is still a
+                // model.
+                Err(ModelError::Rejected { status, message })
+                    if refused.is_none() && carried && about_content(status) =>
+                {
+                    core.transcript.push(format!(
+                        "# model: the provider refused a request that carried pictures ({status}: {message}); it is sent again without them"
+                    ));
+                    refused = Some(self.conversation.clone());
+                    self.take_pictures_out(
+                        "the model's provider refused the request that carried it",
+                    );
+                    continue;
+                }
+                Err(error) => {
+                    // the request without the pictures did not go through
+                    // either: nothing shows they were why, and the
+                    // conversation is as it was
+                    if refused.is_some() {
+                        self.put_back(&mut refused);
+                        core.transcript.push(if matches!(error, ModelError::Rejected { .. }) {
+                            "# model: it was refused without the pictures too; they are put back"
+                        } else {
+                            "# model: the request without the pictures failed; they are put back"
+                        });
+                    }
+                    match error {
+                        // the harness is ending: the step is taken back,
+                        // and the loop that runs this front end sees the
+                        // stop next
+                        ModelError::Cancelled => {
+                            core.transcript
+                                .push("# the model request was cut off: the harness is ending");
+                            self.conversation.truncate(start);
+                            self.steps.pop();
+                            return RunEnd::Cut;
+                        }
+                        // a model that never answered, or cannot be
+                        // reached, is a harness without a model: it
+                        // detaches (a provider's failure inside an answer
+                        // is a model that answered: it ends the step,
+                        // below)
+                        error
+                            if matches!(error, ModelError::Unreachable(_))
+                                || (!self.reached && !matches!(error, ModelError::Failed(_))) =>
+                        {
+                            return RunEnd::Unreachable(error.to_string());
+                        }
+                        // a later failure ends this step alone, and the
+                        // step is taken back so the next one starts from
+                        // a sound history
+                        error => {
+                            core.transcript.push(format!("# model: {error}"));
+                            Self::say(core, &format!("({error})"));
+                            self.conversation.truncate(start);
+                            self.steps.pop();
+                            if matches!(error, ModelError::Rejected { .. }) {
+                                // a request the provider will not take is
+                                // most often a conversation grown past
+                                // what it reads
+                                let keep = self.steps.len() / 2;
+                                self.forget_oldest(keep);
+                                core.transcript
+                                    .push("# the agent forgot the older half of its conversation");
+                            }
+                            return RunEnd::Done;
+                        }
+                    }
                 }
             };
             self.reached = true;
@@ -203,26 +404,64 @@ impl Agent {
                     }
                     // every call gets its result, whatever the clock says:
                     // a call without one would break the conversation
-                    let results = calls
-                        .iter()
-                        .map(|call| {
-                            let outcome = tools::call(core, &call.name, &call.input);
-                            ToolResult {
-                                id: call.id.clone(),
-                                content: outcome.content,
-                                is_error: outcome.is_error,
-                            }
-                        })
-                        .collect();
+                    let mut results = Vec::with_capacity(calls.len());
+                    // the pictures of the whole round, which share one limit
+                    let (mut shown, mut looked) = (Vec::new(), 0);
+                    for call in &calls {
+                        let mut pictures = self.pictures(MAX_AT_ONCE.saturating_sub(looked));
+                        let outcome =
+                            tools::call_showing(core, &call.name, &call.input, &mut pictures);
+                        note(core, &pictures);
+                        results.push(ToolResult {
+                            id: call.id.clone(),
+                            content: outcome.content + &pictures.lines(),
+                            is_error: outcome.is_error,
+                        });
+                        looked += pictures.looked();
+                        shown.extend(pictures.into_shown());
+                    }
                     self.conversation.push(Message::Results(results));
+                    self.show(shown);
                 }
             }
         }
+        self.put_back(&mut refused);
         core.transcript.push(format!(
             "# the step was ended after {MAX_ROUNDS} requests to the model"
         ));
         Self::say(core, "(the step was ended: too many requests to the model)");
         RunEnd::Done
+    }
+}
+
+/// Whether a provider's refusal may be of what the request holds: a
+/// status for a request it cannot take as it is. A key it does not know,
+/// a model it does not have and the like are not.
+fn about_content(status: u16) -> bool {
+    matches!(status, 400 | 413 | 415 | 422)
+}
+
+/// The entry that stands where pictures were: a line for each, naming
+/// the file and why it is no longer shown.
+fn gone(pictures: &[Picture], why: &str) -> Message {
+    let lines: Vec<String> = pictures
+        .iter()
+        .map(|picture| {
+            format!(
+                "[picture no longer shown: {} ({}): {why}]",
+                picture.path, picture.label
+            )
+        })
+        .collect();
+    Message::User(lines.join("\n"))
+}
+
+/// A transcript line for each marked value that named a file.
+fn note(core: &mut Core, pictures: &Pictures) {
+    for found in &pictures.found {
+        let line = found.line();
+        core.transcript
+            .push(format!("# {}", line.trim_matches(['[', ']'])));
     }
 }
 
@@ -315,13 +554,14 @@ pub(crate) fn wake_message(core: &Core, wake: &Wake) -> String {
 impl Front for Agent {
     fn run(&mut self, core: &mut Core, wake: &Wake, deadline: Option<Instant>) -> RunEnd {
         let input = self.wake_text(core, wake);
-        self.step(core, input, deadline)
+        let with = self.wake_pictures(core, wake);
+        self.step(core, input, with, deadline)
     }
 
     fn user_line(&mut self, core: &mut Core, line: &str) -> RunEnd {
         let mut input = line.to_string();
         input.push_str(&news_since(core, &mut self.shown));
-        self.step(core, input, None)
+        self.step(core, input, Pictures::default(), None)
     }
 
     fn greeting(&self, core: &Core) -> String {

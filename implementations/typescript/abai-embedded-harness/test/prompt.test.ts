@@ -147,6 +147,44 @@ describe("composeSystemPrompt", () => {
 		}
 	});
 
+	test("the use content is a section of its own right before the rules, and a blank one changes nothing", () => {
+		const plain = compose();
+		const withUse = composeSystemPrompt({
+			identity: IDENTITY,
+			manifest,
+			mode: "turns",
+			options: base,
+			use: "Keep the queue under ten.\n",
+		});
+		expect(withUse).toContain("\n# Use\n\nKeep the queue under ten.\n\n# Rules\n");
+		expect(plain).not.toContain("# Use");
+		for (const blank of [undefined, "", "  \n"]) {
+			expect(composeSystemPrompt({ identity: IDENTITY, manifest, mode: "turns", options: base, use: blank })).toBe(
+				plain,
+			);
+		}
+	});
+
+	test("the use section follows the events and transcript paragraph, and the owner's text still ends the prompt", () => {
+		const text = composeSystemPrompt({
+			identity: IDENTITY,
+			manifest,
+			mode: "turns",
+			options: base,
+			use: "Keep the queue under ten.",
+			addendum: "Lab rule: fix small things in the workshop.",
+		});
+		const use = text.indexOf("# Use");
+		const paragraph = text.indexOf("The program's own output and its exit arrive as abai.io.stdout");
+		const events = text.indexOf("## Events that wake you");
+		expect(paragraph).toBeGreaterThan(-1);
+		expect(events).toBeLessThan(use);
+		expect(paragraph).toBeLessThan(use);
+		expect(use).toBeLessThan(text.indexOf("# Rules"));
+		expect(text.indexOf("# Rules")).toBeLessThan(text.indexOf("# From the owner"));
+		expect(text.endsWith("Lab rule: fix small things in the workshop.\n")).toBe(true);
+	});
+
 	test("is byte-stable and free of per-attach data", () => {
 		const text = compose();
 		expect(compose()).toBe(text);

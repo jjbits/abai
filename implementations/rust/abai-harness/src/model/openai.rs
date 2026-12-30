@@ -61,6 +61,29 @@ fn messages(request: &Request<'_>) -> Vec<Value> {
         match message {
             Message::User(text) if text.trim().is_empty() => {}
             Message::User(text) => out.push(json!({"role": "user", "content": text})),
+            Message::Pictures(pictures) if pictures.is_empty() => {}
+            // a `tool` message takes text only, so pictures go in a user
+            // message of their own, which follows the round's results
+            Message::Pictures(pictures) => {
+                let parts: Vec<Value> = pictures
+                    .iter()
+                    .flat_map(|picture| {
+                        [
+                            json!({"type": "text", "text": picture.caption()}),
+                            json!({
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": format!(
+                                        "data:{};base64,{}",
+                                        picture.media_type, picture.data
+                                    ),
+                                },
+                            }),
+                        ]
+                    })
+                    .collect();
+                out.push(json!({"role": "user", "content": parts}));
+            }
             Message::Assistant { text, calls, .. }
                 if text.trim().is_empty() && calls.is_empty() => {}
             Message::Assistant { text, calls, .. } => {
@@ -136,6 +159,39 @@ fn content_of(message: &Value) -> String {
             .filter_map(|part| text_of(part, "text"))
             .collect(),
         _ => String::new(),
+    }
+}
+
+/// The one native reason that makes an empty stop a failure. A gateway
+/// such as OpenRouter reports its provider's `MALFORMED_RESPONSE` as
+/// `stop`, and only `native_finish_reason` still names it. Any other
+/// empty stop ends quietly. The rule is arx-06's
+/// (`openrouter-finish-reason.ts`; changed between 1.6.1 and 1.11.0,
+/// before that it was every reason outside a list of clean ones).
+/// arx-06 reads the native reason only from OpenRouter; this reads it
+/// from any host that sends one.
+const MALFORMED_NATIVE_STOP: &str = "malformed_response";
+
+/// An answer that is really a failure of the provider behind it.
+enum Failure {
+    /// `finish_reason: "error"`: the provider failed while answering.
+    Stopped,
+    /// A `stop` whose native reason is `MALFORMED_RESPONSE`: a failure
+    /// when the answer has nothing in it, with the native reason.
+    EmptyStop(String),
+}
+
+fn provider_failure(answer: &Value) -> Option<Failure> {
+    let choice = &answer["choices"][0];
+    match choice["finish_reason"].as_str() {
+        Some("error") => Some(Failure::Stopped),
+        // `end` is a stop, as in arx-06. An absent reason is taken for a
+        // stop here; arx-06 makes an answer without one an error
+        Some("stop") | Some("end") | None => choice["native_finish_reason"]
+            .as_str()
+            .filter(|native| native.eq_ignore_ascii_case(MALFORMED_NATIVE_STOP))
+            .map(|native| Failure::EmptyStop(native.to_string())),
+        _ => None,
     }
 }
 
@@ -235,7 +291,24 @@ impl Model for OpenAiCompatible {
         let answer = self
             .http
             .post(&url, &headers, &body, error_message, request.limit)?;
-        reply(answer)
+        // an answer that is its provider's failure is an error, not a reply
+        let failure = provider_failure(&answer);
+        if matches!(failure, Some(Failure::Stopped)) {
+            return Err(ModelError::Failed(
+                "it stopped with an error before its answer was complete".to_string(),
+            ));
+        }
+        let reply = reply(answer)?;
+        match failure {
+            Some(Failure::EmptyStop(native))
+                if reply.text.trim().is_empty() && reply.calls.is_empty() =>
+            {
+                Err(ModelError::Failed(format!(
+                    "it returned an empty answer (native_finish_reason: {native})"
+                )))
+            }
+            _ => Ok(reply),
+        }
     }
 
     fn cancel_with(&mut self, cancel: &Cancel) {
@@ -357,6 +430,108 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_is_its_providers_failure_is_an_error() {
+        let messages = [Message::User("x".to_string())];
+        let request = Request {
+            system: "",
+            tools: &[],
+            messages: &messages,
+            limit: None,
+        };
+        let ask = |choice: Value| {
+            let provider = FakeProvider::start(vec![Answer::ok(json!({"choices": [choice]}))]);
+            let mut model = OpenAiCompatible::new("local", &provider.url, Some(""), "m", timing());
+            let result = model.complete(&request);
+            // one attempt: it is not asked for again
+            assert_eq!(provider.requests().len(), 1);
+            result
+        };
+        let busy = |result: Result<Reply, ModelError>| match result {
+            Err(ModelError::Failed(message)) => message,
+            other => panic!("{other:?}"),
+        };
+        // the provider failed while answering
+        let stopped = busy(ask(
+            json!({"finish_reason": "error", "message": {"content": "half an ans"}}),
+        ));
+        assert!(stopped.contains("stopped with an error"), "{stopped}");
+        // the same with no message in the choice at all
+        let bare = busy(ask(json!({"finish_reason": "error"})));
+        assert!(bare.contains("stopped with an error"), "{bare}");
+        // an empty stop whose native reason is a failure
+        let empty = busy(ask(json!({
+            "finish_reason": "stop",
+            "native_finish_reason": "MALFORMED_RESPONSE",
+            "message": {"content": "  "}
+        })));
+        assert!(
+            empty.contains("native_finish_reason: MALFORMED_RESPONSE"),
+            "{empty}"
+        );
+        // the same native reason with something said is a reply
+        let said = ask(json!({
+            "finish_reason": "stop",
+            "native_finish_reason": "MALFORMED_RESPONSE",
+            "message": {"content": "hi"}
+        }));
+        assert_eq!(said.unwrap().text, "hi");
+        // the native reason is matched in any letter case
+        let lower = busy(ask(json!({
+            "finish_reason": "stop",
+            "native_finish_reason": "malformed_response",
+            "message": {"content": ""}
+        })));
+        assert!(
+            lower.contains("native_finish_reason: malformed_response"),
+            "{lower}"
+        );
+        let mixed = busy(ask(json!({
+            "finish_reason": "stop",
+            "native_finish_reason": "Malformed_Response",
+            "message": {"content": ""}
+        })));
+        assert!(mixed.contains("Malformed_Response"), "{mixed}");
+        // an answer that did not stop is a reply whatever its native reason
+        let cut = ask(json!({
+            "finish_reason": "length",
+            "native_finish_reason": "MALFORMED_RESPONSE",
+            "message": {"content": ""}
+        }));
+        assert_eq!(cut.unwrap().stop, Stop::MaxTokens);
+        // an empty stop with any other native reason ends quietly: one its
+        // provider calls clean, and one nobody has listed
+        for native in ["END_TURN", "OTHER", "insufficient_system_resource", ""] {
+            let quiet = ask(json!({
+                "finish_reason": "stop",
+                "native_finish_reason": native,
+                "message": {"content": ""}
+            }));
+            assert_eq!(quiet.unwrap().text, "", "{native}");
+        }
+        // no native reason: an empty stop ends quietly
+        let plain = ask(json!({"finish_reason": "stop", "message": {"content": ""}}));
+        assert_eq!(plain.unwrap().text, "");
+        // `end` is a stop too, and so is an absent reason here
+        for reason in [json!("end"), Value::Null] {
+            let ended = busy(ask(json!({
+                "finish_reason": reason,
+                "native_finish_reason": "MALFORMED_RESPONSE",
+                "message": {"content": ""}
+            })));
+            assert!(ended.contains("MALFORMED_RESPONSE"), "{ended}");
+        }
+        // a failing native reason with a tool call and no text is a reply
+        let called = ask(json!({
+            "finish_reason": "stop",
+            "native_finish_reason": "MALFORMED_RESPONSE",
+            "message": {"content": "", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "abai_status", "arguments": "{}"}}
+            ]}
+        }));
+        assert_eq!(called.unwrap().calls.len(), 1);
+    }
+
+    #[test]
     fn no_key_sends_no_authorization() {
         let provider = FakeProvider::start(vec![Answer::ok(json!({
             "choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]
@@ -431,6 +606,68 @@ mod tests {
                 &json!({}),
                 &json!({}),
                 &json!({"invalid_arguments": "{oops"})
+            ]
+        );
+    }
+
+    #[test]
+    fn pictures_go_in_a_user_message_after_the_results() {
+        let picture = crate::model::Picture {
+            path: "/tmp/a.png".to_string(),
+            media_type: "image/png",
+            data: "QUJD".into(),
+            label: "cell frame.last".to_string(),
+        };
+        let conversation = [
+            Message::User("look".to_string()),
+            Message::Assistant {
+                text: String::new(),
+                calls: vec![
+                    ToolCall {
+                        id: "c1".to_string(),
+                        name: "abai_cells".to_string(),
+                        input: json!({"names": ["frame.last"]}),
+                    },
+                    ToolCall {
+                        id: "c2".to_string(),
+                        name: "abai_status".to_string(),
+                        input: json!({}),
+                    },
+                ],
+                raw: None,
+            },
+            Message::Results(vec![
+                ToolResult {
+                    id: "c1".to_string(),
+                    content: "one".to_string(),
+                    is_error: false,
+                },
+                ToolResult {
+                    id: "c2".to_string(),
+                    content: "two".to_string(),
+                    is_error: false,
+                },
+            ]),
+            Message::Pictures(vec![picture]),
+            Message::Pictures(Vec::new()),
+        ];
+        let request = Request {
+            system: "",
+            tools: &[],
+            messages: &conversation,
+            limit: None,
+        };
+        let sent = messages(&request);
+        assert_eq!(sent.len(), 5, "{sent:?}");
+        assert_eq!(
+            sent[2..],
+            [
+                json!({"role": "tool", "tool_call_id": "c1", "content": "one"}),
+                json!({"role": "tool", "tool_call_id": "c2", "content": "two"}),
+                json!({"role": "user", "content": [
+                    {"type": "text", "text": "Picture from cell frame.last: /tmp/a.png"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,QUJD"}}
+                ]}),
             ]
         );
     }

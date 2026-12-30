@@ -20,6 +20,7 @@ pub mod model;
 pub mod net;
 #[cfg(unix)]
 pub mod network;
+pub mod picture;
 pub mod prompt;
 #[cfg(unix)]
 pub mod sidecar;

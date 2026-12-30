@@ -28,6 +28,8 @@
 			"*/src/**/*.ts",
 			"*/test/**/*.ts",
 			"*/examples/**/*.ts",
+			"cross-check/**/*.ts",
+			"gate/**/*.ts",
 			"*/vitest.config.ts",
 			"vitest.base.ts",
 			"!**/node_modules/**/*",

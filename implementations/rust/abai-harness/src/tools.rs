@@ -2,12 +2,13 @@
 //! section 4.2). A tool reads its input, runs one act on the core, and
 //! answers text.
 
-use abai_stub::manifest::cut_utf8;
+use abai_stub::manifest::{ValueType, cut_utf8};
 use serde_json::{Map, Value, json};
 
 use crate::attention::WatchOp;
 use crate::core::Core;
 use crate::model::ToolSpec;
+use crate::picture::Pictures;
 
 /// The most bytes a tool result carries.
 pub const RESULT_CAP: usize = 16 * 1024;
@@ -84,7 +85,7 @@ const WATCH_OPS: &[&str] = &["changed", "eq", "ne", "gt", "lt", "crossed"];
 const TOOLS: &[Tool] = &[
     Tool {
         name: "abai_status",
-        description: "What the harness is attached to: the program, its mode, whether it is attached, the audit log, the decisions waiting on you, and the number the next transcript line will have.",
+        description: "What the harness is attached to: the program, its mode, whether it is attached (and why not), the seconds left in the step in progress, the program's process id and the connection, the audit log, the decisions waiting on you and the seconds each has left, the watches and the timers, the attention budget and what is used of it, and the number the next transcript line will have.",
         params: &[],
     },
     Tool {
@@ -197,7 +198,7 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "abai_watch",
-        description: "Watch a cell: the watch wakes you when it fires. changed: the cell was written. eq, ne, gt, lt: the comparison with value starts to hold. crossed: the cell's value passes the number value. The harness looks at the cell every cadence_ms (default: the cell's own cadence, else one second). A watch on the same cell and comparison replaces the old one; remove: true stops every watch on the cell. There are no watches in turns mode.",
+        description: "Watch a cell: the watch wakes you when it fires. changed: the cell was written. eq, ne, gt, lt: the comparison with value starts to hold. crossed: the cell goes from below value to value or above, or back below it. gt, lt and crossed compare two numbers or two strings. The harness looks at the cell every cadence_ms (default: the cell's own cadence, else one second). A watch on the same cell and comparison replaces the old one; remove: true stops every watch on the cell. There are no watches in turns mode.",
         params: &[
             Param {
                 name: "cell",
@@ -357,10 +358,10 @@ const TOOLS: &[Tool] = &[
             kind: Kind::Whole {
                 min: 1,
                 max: Some(1000),
-                default: Some(50),
+                default: Some(100),
             },
             required: false,
-            description: "How many records, the newest kept (default 50)",
+            description: "How many records, the newest kept (default 100)",
         }],
     },
 ];
@@ -609,6 +610,117 @@ fn newest_records(mut audit: Value) -> String {
 
 /// Run one tool call against the core.
 pub fn call(core: &mut Core, name: &str, input: &Value) -> ToolOutcome {
+    run(core, name, input, None)
+}
+
+/// Run one tool call for an agent that is shown pictures (contract
+/// section 5): the files that the marked values of the result name are
+/// read into `pictures`. The outcome's text is the same as `call` gives;
+/// what to say about the pictures is the caller's.
+pub fn call_showing(
+    core: &mut Core,
+    name: &str,
+    input: &Value,
+    pictures: &mut Pictures,
+) -> ToolOutcome {
+    run(core, name, input, Some(pictures))
+}
+
+/// A knob's value as its declared type, when the agent wrote it as text. A
+/// knob may be of any type, so the tool's schema cannot say which, and a
+/// model then often writes `"7"` for 7. Text that reads as the declared
+/// `int`, `float` or `bool` becomes that; anything else is passed on as it
+/// is, for the program to refuse.
+pub fn as_declared(declared: Option<ValueType>, value: &Value) -> Value {
+    let Some(text) = value.as_str() else {
+        return value.clone();
+    };
+    // a whole number a double holds exactly, as the TypeScript side reads one
+    let whole = |text: &str| {
+        text.parse::<i64>()
+            .ok()
+            .filter(|whole| whole.unsigned_abs() < 1 << 53)
+    };
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    let unsigned = text.strip_prefix('-').unwrap_or(text);
+    match declared {
+        Some(ValueType::Int) if digits(unsigned) => {
+            whole(text).map_or_else(|| value.clone(), Value::from)
+        }
+        Some(ValueType::Float) => {
+            // digits with an optional point, or a point and digits; then an optional exponent
+            let (mantissa, exponent) = match unsigned.find(['e', 'E']) {
+                Some(at) => (&unsigned[..at], Some(&unsigned[at + 1..])),
+                None => (unsigned, None),
+            };
+            let mantissa_reads = match mantissa.split_once('.') {
+                Some((whole, fraction)) => {
+                    (digits(whole) && (fraction.is_empty() || digits(fraction)))
+                        || (whole.is_empty() && digits(fraction))
+                }
+                None => digits(mantissa),
+            };
+            let exponent_reads = exponent.is_none_or(|exponent| {
+                digits(exponent.strip_prefix(['-', '+']).unwrap_or(exponent))
+            });
+            if !(mantissa_reads && exponent_reads) {
+                return value.clone();
+            }
+            // a whole number stays one, as when the agent writes it as a number
+            if digits(unsigned)
+                && let Some(whole) = whole(text)
+            {
+                return Value::from(whole);
+            }
+            text.parse::<f64>()
+                .ok()
+                .filter(|number| number.is_finite())
+                .and_then(serde_json::Number::from_f64)
+                .map_or_else(|| value.clone(), Value::Number)
+        }
+        Some(ValueType::Bool) if text == "true" || text == "false" => Value::Bool(text == "true"),
+        _ => value.clone(),
+    }
+}
+
+/// The marked cells among those read. A picture is shown for a cell the
+/// call named; a read of every cell shows none, so that a look at the
+/// program's state does not cost a picture each time.
+fn look_at_cells(core: &Core, values: &Value, named: bool, pictures: &mut Pictures) {
+    for cell in core
+        .manifest()
+        .cells
+        .iter()
+        .filter(|cell| cell.is_picture())
+    {
+        let Some(value) = values.get(&cell.name) else {
+            continue;
+        };
+        let label = format!("cell {}", cell.name);
+        if named {
+            pictures.look(label, Some(value));
+        } else {
+            pictures.skip(label, Some(value), "name the cell in abai_cells to see it");
+        }
+    }
+}
+
+/// The marked fields of a capability's result.
+fn look_at_result(core: &Core, capability: &str, result: &Value, pictures: &mut Pictures) {
+    let Some(declared) = core.manifest().capability(capability) else {
+        return;
+    };
+    for (name, field) in &declared.result.0 {
+        if field.is_picture() {
+            pictures.look(
+                format!("capability {capability}, field {name}"),
+                result.get(name),
+            );
+        }
+    }
+}
+
+fn run(core: &mut Core, name: &str, input: &Value, pictures: Option<&mut Pictures>) -> ToolOutcome {
     let Some(tool) = TOOLS.iter().find(|t| t.name == name) else {
         return ToolOutcome::error(format!("unknown tool {name}"));
     };
@@ -643,17 +755,27 @@ pub fn call(core: &mut Core, name: &str, input: &Value) -> ToolOutcome {
                     .collect();
                 (!names.is_empty()).then_some(names)
             });
-            core.cells(names.as_deref()).map(|v| v.to_string())
+            let cells = core.cells(names.as_deref());
+            if let (Ok(values), Some(pictures)) = (&cells, pictures) {
+                look_at_cells(core, values, names.is_some(), pictures);
+            }
+            cells.map(|v| v.to_string())
         }
         "abai_set" => {
-            let value = input.get("value").unwrap_or(&null);
-            core.set(text(input, "cell"), value, text(input, "reason"))
+            let cell = text(input, "cell");
+            let declared = core.manifest().cell(cell).map(|declared| declared.ty);
+            let value = as_declared(declared, input.get("value").unwrap_or(&null));
+            core.set(cell, &value, text(input, "reason"))
                 .map(|v| v.to_string())
         }
         "abai_call" => {
             let params = input.get("params").unwrap_or(&null);
-            core.call(text(input, "capability"), params, text(input, "reason"))
-                .map(|v| v.to_string())
+            let capability = text(input, "capability");
+            let result = core.call(capability, params, text(input, "reason"));
+            if let (Ok(value), Some(pictures)) = (&result, pictures) {
+                look_at_result(core, capability, value, pictures);
+            }
+            result.map(|v| v.to_string())
         }
         "abai_decide" => {
             let answer = input.get("answer").unwrap_or(&null);
@@ -728,7 +850,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use abai_stub::app::Abaigram;
     use abai_stub::content::Content;
@@ -868,6 +990,98 @@ mod tests {
         assert_eq!(status["program"], "tooled");
         assert_eq!(status["mode"], "turns");
         assert_eq!(status["attached"], true);
+        assert_eq!(status["pid"], std::process::id());
+        assert_eq!(status["connection"], "direct");
+        assert_eq!(status["timers"], json!([]));
+        assert_eq!(status["detached"], Value::Null);
+    }
+
+    #[test]
+    fn status_shows_the_budget_and_what_is_used_of_it() {
+        let mut f = fixture();
+        f.core.spent(120);
+        let now = std::time::Instant::now();
+        f.core.budget().delivered(now);
+        let status: Value =
+            serde_json::from_str(&ok(&mut f.core, "abai_status", json!({}))).unwrap();
+        let budget = &status["budget"];
+        assert_eq!(budget["wakes_used"], 1);
+        assert_eq!(budget["tokens_used"], 120);
+        // the fixture's manifest declares no limits
+        assert_eq!(budget["wakes_per_minute"], Value::Null);
+        assert_eq!(budget["tokens_per_hour"], Value::Null);
+    }
+
+    #[test]
+    fn a_value_written_as_text_is_read_as_the_knobs_type() {
+        let int = |text: &str| as_declared(Some(ValueType::Int), &json!(text));
+        assert_eq!(int("7"), json!(7));
+        assert_eq!(int("-12"), json!(-12));
+        assert_eq!(int("9007199254740991"), json!(9007199254740991_i64));
+        assert_eq!(int("007"), json!(7));
+        for left in [
+            "",
+            "-",
+            "7.0",
+            "+7",
+            " 7",
+            "7 ",
+            "0x7",
+            "seven",
+            "9007199254740992",
+            "1e3",
+            "--1",
+            "7\n",
+            "７",
+        ] {
+            assert_eq!(int(left), json!(left), "{left:?}");
+        }
+        let float = |text: &str| as_declared(Some(ValueType::Float), &json!(text));
+        assert_eq!(float("0.5"), json!(0.5));
+        assert_eq!(float("-.5"), json!(-0.5));
+        assert_eq!(float("5."), json!(5.0));
+        assert_eq!(float("7"), json!(7));
+        assert_eq!(float("1.e5"), json!(100000.0));
+        assert_eq!(float("1E+5"), json!(100000.0));
+        assert_eq!(float("1.5e3"), json!(1500.0));
+        assert_eq!(float("2E-2"), json!(0.02));
+        for left in [
+            "", ".", "-", "1e", "e5", "+1", "1.2.3", "inf", "NaN", "1e999", "0x1p3", "1 ", "1e-",
+            "1e+", "--1", "1e5e5", "1e+-5", "-.e5",
+        ] {
+            assert_eq!(float(left), json!(left), "{left:?}");
+        }
+        let bool = |text: &str| as_declared(Some(ValueType::Bool), &json!(text));
+        assert_eq!(bool("true"), json!(true));
+        assert_eq!(bool("false"), json!(false));
+        assert_eq!(bool("True"), json!("True"));
+        assert_eq!(bool("1"), json!("1"));
+        // text stays text for a knob of text, and what is not text is not touched
+        assert_eq!(
+            as_declared(Some(ValueType::String), &json!("7")),
+            json!("7")
+        );
+        assert_eq!(
+            as_declared(Some(ValueType::Enum), &json!("true")),
+            json!("true")
+        );
+        assert_eq!(as_declared(Some(ValueType::Int), &json!(7.5)), json!(7.5));
+        assert_eq!(as_declared(None, &json!("7")), json!("7"));
+
+        // through the tool: the knob takes it, and what does not read is refused as before
+        let mut f = fixture();
+        let set = ok(
+            &mut f.core,
+            "abai_set",
+            json!({"cell": "step", "value": "5", "reason": "faster"}),
+        );
+        assert_eq!(set, r#"{"name":"step","value":5}"#);
+        let refused = call(
+            &mut f.core,
+            "abai_set",
+            &json!({"cell": "step", "value": "fast", "reason": "faster"}),
+        );
+        assert!(refused.is_error, "{}", refused.content);
     }
 
     #[test]
@@ -920,7 +1134,7 @@ mod tests {
         let mut f = fixture();
         let id = f
             .core
-            .open_decision("pick", json!({}), Duration::from_secs(30))
+            .open_decision("pick", json!({}), Instant::now(), Duration::from_secs(30))
             .unwrap();
         let said = ok(
             &mut f.core,
@@ -1479,7 +1693,10 @@ mod tests {
         );
         let status: Value =
             serde_json::from_str(&ok(&mut f.core, "abai_status", json!({}))).unwrap();
-        assert_eq!(status["timers"], 2);
+        let timers = status["timers"].as_array().unwrap();
+        assert_eq!(timers.len(), 2);
+        assert_eq!(timers[0]["note"], "look again");
+        assert_eq!(timers[1], json!({"in_s": 86400, "note": ""}));
     }
 
     #[test]

@@ -253,6 +253,7 @@ pub fn serve(
     manifest: &Manifest,
     content: &Content,
     mode: Mode,
+    options: &crate::core::Options,
     attach: Option<Attach>,
 ) -> (McpFront, McpChannel) {
     let McpIo {
@@ -389,7 +390,7 @@ pub fn serve(
     let front = McpFront {
         state: state.clone(),
         out: out.clone(),
-        system: prompt::compose(manifest, content, mode, Form::Mcp),
+        system: prompt::compose_with(manifest, content, mode, Form::Mcp, options),
         names,
         attach,
         closed,
@@ -659,6 +660,24 @@ impl Front for McpFront {
 
     fn greeting(&self, core: &Core) -> String {
         format!("serving {} to an MCP client", core.manifest().name)
+    }
+
+    fn detached(&mut self, core: &mut Core) {
+        // the agent cannot see the program go: it is woken, as for any
+        // other wake, now or at its next abai_wait
+        const GONE: &str = "the program has gone";
+        let head = match core.detach_reason() {
+            Some(reason) if reason != GONE => format!("{GONE} ({reason})"),
+            _ => GONE.to_string(),
+        };
+        let mut text = format!("{head}; abai_attach attaches again when it is back");
+        let mut state = self.state();
+        if state.wait.is_some() {
+            text.push_str(&news_since(core, &mut state.shown));
+            state.deliver(&self.out, &text);
+        } else {
+            state.hold(text);
+        }
     }
 }
 

@@ -167,7 +167,7 @@ fn declarations(name: &str, modes: &[Mode], root: &std::path::Path) -> Declarati
 
 fn unused() -> Linked {
     Linked {
-        front: Box::new(|_, _, _| Err("an MCP server needs no model".to_string())),
+        front: Box::new(|_, _, _, _| Err("an MCP server needs no model".to_string())),
         channel: Box::new(|| None),
         options: Options::default(),
         home: None,
@@ -338,7 +338,11 @@ fn the_clients_agent_reads_and_steers_the_program() {
     assert!(status.contains(r#""attached":true"#), "{status}");
     assert_eq!(
         audit_lines(&f.dir.join("audit.jsonl")),
-        ["knob step ok", "call at_safepoint ok", "call change ok"]
+        [
+            "knob step ok",
+            "capability at_safepoint ok",
+            "capability change ok"
+        ]
     );
     let audit = std::fs::read_to_string(f.dir.join("audit.jsonl")).unwrap();
     assert!(audit.contains(r#""consent":"auto""#), "{audit}");
@@ -494,7 +498,7 @@ fn a_decision_is_handed_to_the_parked_agent_and_settled_when_it_parks_again() {
     assert!(turn.join().unwrap());
     assert_eq!(
         audit_lines(&f.dir.join("audit.jsonl")),
-        ["decision on_limit ok", "turn each_lap ok"]
+        ["decision on_limit agent", "turn each_lap ok"]
     );
 
     // the client goes: the server ends, and the program is the plain program

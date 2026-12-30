@@ -16,8 +16,8 @@ use abai_harness::core::{Code, Launcher, Options, Program, Signal, UserChannel};
 use abai_harness::embedded::{Linked, RunEnd, Wake};
 use abai_harness::sidecar::{Ended, Then, serve};
 use abai_stub::app::{Abaigram, Answer};
-use abai_stub::declare::{Capability, Cell, Decision, Declarations, Event, Turn};
-use abai_stub::manifest::{Field, Mode, Pause, Schema};
+use abai_stub::declare::{Capability, Cell, Decision, Declarations, Event, LifecycleOp, Turn};
+use abai_stub::manifest::{Field, Mode, Pause, Policy, Schema};
 use abai_stub::sidecar::descriptors;
 use common::{Script, Scripted, User, audit_lines, reasons};
 use serde_json::{Value, json};
@@ -89,7 +89,7 @@ impl Fixture {
     fn linked(&self, with_user: bool) -> Linked {
         let (script, user) = (self.script.clone(), self.user.clone());
         Linked {
-            front: Box::new(move |_, _, _| Ok(Box::new(Scripted(script.clone())))),
+            front: Box::new(move |_, _, _, _| Ok(Box::new(Scripted(script.clone())))),
             channel: Box::new(move || {
                 with_user.then(|| Box::new(user.clone()) as Box<dyn UserChannel>)
             }),
@@ -134,6 +134,11 @@ impl Fixture {
 }
 
 fn fixture(label: &str) -> Fixture {
+    fixture_with(label, |declarations| declarations)
+}
+
+/// A fixture whose declarations are changed by `adjust` first.
+fn fixture_with(label: &str, adjust: impl FnOnce(Declarations) -> Declarations) -> Fixture {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     // short: a socket's path has a small limit
     let dir = std::env::temp_dir().join(format!(
@@ -195,6 +200,7 @@ fn fixture(label: &str) -> Fixture {
         .turn(Turn::new("each_lap", "5s", "After a lap."))
         .turn(Turn::new("short", "200ms", "A turn with little time."));
 
+    let declarations = adjust(declarations);
     let home = dir.join("h").display().to_string();
     let env = move |name: &str| (name == "ABAI_HOME").then(|| home.clone());
     let app = Abaigram::with_env(&declarations, &env).unwrap();
@@ -278,7 +284,11 @@ fn a_harness_reads_the_region_and_answers_across_the_socket() {
     assert!(f.app.turn("each_lap").unwrap().give());
     assert_eq!(
         f.audit(),
-        ["knob step ok", "decision on_limit ok", "turn each_lap ok"]
+        [
+            "knob step ok",
+            "decision on_limit agent",
+            "turn each_lap ok"
+        ]
     );
 }
 
@@ -384,7 +394,7 @@ fn a_turn_the_program_stopped_waiting_for_is_not_recorded_as_had() {
     assert!(started.elapsed() < Duration::from_millis(1300));
     f.script.wait_for(1);
     wait_until("the turn is on the record", || !f.audit().is_empty());
-    assert_eq!(f.audit(), ["turn short timeout"]);
+    assert_eq!(f.audit(), ["turn short default cause=timeout"]);
 }
 
 #[test]
@@ -418,7 +428,7 @@ fn a_harness_that_goes_leaves_the_program_running_and_another_can_attach() {
         f.audit(),
         [
             "turn each_lap default cause=detached",
-            "counter on_limit default cause=no_harness",
+            "counters decision:on_limit default cause=no_harness",
             "turn each_lap ok"
         ]
     );
@@ -465,7 +475,10 @@ fn a_session_started_from_outside_ends_the_harness_when_the_user_leaves() {
         ["a session", "you said hello"]
     );
     wait_until("the program sees it go", || !f.app.attached());
-    assert_eq!(f.audit(), ["decision on_limit ok", "touchpoint session ok"]);
+    assert_eq!(
+        f.audit(),
+        ["decision on_limit agent", "touchpoint session ok"]
+    );
 }
 
 #[test]
@@ -496,7 +509,7 @@ fn a_harness_with_no_model_tells_the_program_why_it_did_not_attach() {
     let f = fixture("unconfigured");
     let socket = f.app.sidecar_socket().unwrap().to_path_buf();
     let linked = Linked {
-        front: Box::new(|_, _, _| Err("no model is configured".to_string())),
+        front: Box::new(|_, _, _, _| Err("no model is configured".to_string())),
         channel: Box::new(|| None),
         options: Options::default(),
         home: None,
@@ -561,9 +574,9 @@ fn a_cooperative_pause_holds_safepoints_and_touchpoints_until_the_resume() {
         f.audit(),
         [
             "lifecycle pause ok",
-            "lifecycle pause failed",
+            "lifecycle pause error cause=invalid",
             "turn each_lap ok",
-            "call at_safepoint ok",
+            "capability at_safepoint ok",
             "lifecycle resume ok",
             "turn each_lap ok"
         ]
@@ -625,7 +638,7 @@ fn an_attached_harness_can_ask_for_a_graceful_stop_and_nothing_more() {
     );
     assert_eq!(f.seen.stops.load(Ordering::SeqCst), 1);
     // stop is a confirm act by default: the user was asked, and said yes
-    assert_eq!(f.audit(), ["lifecycle stop ok", "decision on_limit ok"]);
+    assert_eq!(f.audit(), ["lifecycle stop ok", "decision on_limit agent"]);
 
     // with no program thread at a safepoint the stop is not served, and
     // the harness says the program did not stop
@@ -709,4 +722,53 @@ fn a_launcher_whose_agent_is_lost_lets_the_program_go_and_stays() {
     let _second = f.harness();
     f.script.then(|_, _| {});
     assert!(f.app.turn("each_lap").unwrap().give());
+}
+
+#[test]
+fn a_forbidden_lifecycle_line_names_the_program_and_the_socket_connection() {
+    let f = fixture_with("forbid", |declarations| {
+        declarations.lifecycle_policy(LifecycleOp::Stop, Policy::Forbid)
+    });
+    let harness = f.harness();
+    f.script.then(|core, _| {
+        let refused = core.lifecycle("stop", "the work is done").unwrap_err();
+        assert_eq!(refused.code, Code::Forbidden);
+    });
+    f.app.event("alarm").unwrap().emit(|p| p.int("level", 1));
+    f.script.wait_for(1);
+    wait_until("the line is written", || !f.audit().is_empty());
+    let text = std::fs::read_to_string(f.dir.join("audit.jsonl")).unwrap();
+    let line: Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    let keys: Vec<&str> = line
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "ts", "pid", "conn", "act", "name", "outcome", "reason", "cause", "error", "ms"
+        ]
+    );
+    // the pid is the program's, as its hello said: here, this process
+    assert_eq!(line["pid"], std::process::id());
+    assert_eq!(line["conn"], "k1");
+    assert_eq!(
+        (
+            &line["act"],
+            &line["name"],
+            &line["outcome"],
+            &line["cause"]
+        ),
+        (
+            &json!("lifecycle"),
+            &json!("stop"),
+            &json!("forbidden"),
+            &json!("forbidden")
+        )
+    );
+    assert_eq!(line["reason"], "the work is done");
+    assert_eq!(line["error"], "policy forbids lifecycle stop");
+    drop(harness);
 }

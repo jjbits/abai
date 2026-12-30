@@ -275,6 +275,16 @@ describe("the MCP server's protocol", () => {
 });
 
 describe("the MCP server's tools", () => {
+	test("a knob's number written as text is read as the knob's type", async () => {
+		const w = await world();
+		expect((await w.call("abai_set", { cell: "worker.count", value: "9", reason: "one more" })).text).toBe(
+			"worker.count = 9",
+		);
+		expect(JSON.parse((await w.call("abai_cells")).text)["worker.count"]).toBe(9);
+		// text that is no number is refused as before
+		expect((await w.call("abai_set", { cell: "worker.count", value: "many", reason: "more" })).isError).toBe(true);
+	});
+
 	test("cells, a knob with its reason, a confirm capability under the client's consent, and the audit", async () => {
 		const w = await world();
 		w.app.cell("queue.depth").set(7);

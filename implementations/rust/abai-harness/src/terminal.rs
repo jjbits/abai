@@ -166,9 +166,12 @@ impl UserChannel for Terminal {
 
     fn confirm(&mut self, question: &str, timeout: Duration) -> bool {
         let asked = Instant::now();
-        self.write(&format!("{question} [y/N] "));
+        self.write(&format!("{question}\nAllow? [y/N] "));
         match self.next(Some(asked), Some(timeout)) {
-            Ok(Some(line)) => matches!(line.trim(), "y" | "Y" | "yes" | "Yes" | "YES"),
+            Ok(Some(line)) => {
+                let answer = line.trim();
+                answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+            }
             Ok(None) => false,
             Err(()) => {
                 self.write("\n(no answer in time: denied)\n");
@@ -253,6 +256,9 @@ mod tests {
         for (answer, expected) in [
             ("y\n", true),
             ("yes\n", true),
+            ("Y\n", true),
+            ("yEs\n", true),
+            ("yess\n", false),
             ("no\n", false),
             ("\n", false),
             ("maybe\n", false),
@@ -268,7 +274,7 @@ mod tests {
         drop(keys);
         // the input has ended
         assert!(!terminal.confirm("Do it?", wait));
-        assert!(out.text().starts_with("Do it? [y/N] "));
+        assert!(out.text().starts_with("Do it?\nAllow? [y/N] "));
     }
 
     #[test]
