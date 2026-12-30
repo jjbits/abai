@@ -11,7 +11,7 @@ npm, published from the tarballs in the repository's
 ported from arx-06.
 
 A model is configured once per machine under `~/.abai/` (`<prog> abai
-config`): any of the 42 providers arx-06 1.5.2 carries, with an API key or
+config`): any of the 42 providers arx-06 1.11.0 carries, with an API key or
 an account login where the provider offers one (`<prog> abai config
 providers` lists them), or a FreeToken server. `<prog> abai config login
 <provider>` runs the provider's own sign-in from the terminal: the URL is

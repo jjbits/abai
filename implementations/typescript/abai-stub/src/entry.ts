@@ -15,7 +15,7 @@ import { parseManifestYaml, renderManifestYaml } from "./manifest/render.ts";
 import { type Abaigram, harnessBinary, importHarnessModule, importUpdaterModule } from "./program.ts";
 import { ENV_UPDATED, updateCheckDue, updatedMark } from "./update-gate.ts";
 
-export const STUB_VERSION = "0.3.0";
+export const STUB_VERSION = "0.4.0";
 
 export type CheckStatus = "ok" | "fail" | "skip";
 

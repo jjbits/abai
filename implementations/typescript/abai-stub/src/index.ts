@@ -1,5 +1,5 @@
 /** The abai stub: the library a TypeScript program includes to become an abaigram. See spec/abaigrammar.md. */
-export const ABAI_STUB_VERSION = "0.3.0";
+export const ABAI_STUB_VERSION = "0.4.0";
 
 export {
 	type AuditAct,
